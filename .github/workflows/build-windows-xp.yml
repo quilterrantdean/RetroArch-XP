@@ -79,11 +79,12 @@ jobs:
           # --- Ajustes Windows XP SP3 (5.01) + Pentium 4 HT Prescott ---
           CFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
           CXXFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
+          $(TARGET): $(OBJDIR)/gfx/common/d3dcompiler_common.o $(OBJDIR)/xp_clock_gettime.o
           RARCH_OBJ += $(OBJDIR)/gfx/common/d3dcompiler_common.o $(OBJDIR)/xp_clock_gettime.o
           LIBS += -lksuser
           LDFLAGS += -static -static-libgcc -static-libstdc++ -Wl,--gc-sections -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1
           EOF
-          tail -n 8 retroarch/Makefile.win
+          tail -n 9 retroarch/Makefile.win
 
       - name: Compilar retroarch.exe
         run: |
