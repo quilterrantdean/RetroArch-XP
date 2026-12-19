@@ -1,0 +1,99 @@
+name: Build mGBA Windows XP (Prescott)
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/build-mgba-xp.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-mgba:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Instalar dependencias MinGW i686 e CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git cmake ninja-build binutils-mingw-w64-i686 \
+            gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 \
+            mingw-w64-i686-dev
+
+      - name: Descarregar libretro/mgba
+        run: |
+          git clone --depth 1 https://github.com/libretro/mgba.git mgba
+          cd mgba
+          echo "Commit mgba: $(git rev-parse --short HEAD)"
+          ls -la
+
+      - name: Criar toolchain CMake XP SP3 + Prescott (-O2)
+        run: |
+          cat <<'EOF' > toolchain-xp-prescott.cmake
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_SYSTEM_PROCESSOR x86)
+          set(CMAKE_C_COMPILER i686-w64-mingw32-gcc-win32)
+          set(CMAKE_CXX_COMPILER i686-w64-mingw32-g++-win32)
+          set(CMAKE_RC_COMPILER i686-w64-mingw32-windres)
+          set(CMAKE_FIND_ROOT_PATH /usr/i686-w64-mingw32)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          set(CMAKE_C_FLAGS_INIT "-O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300")
+          set(CMAKE_CXX_FLAGS_INIT "-O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300")
+          set(CMAKE_SHARED_LINKER_FLAGS_INIT "-static-libgcc -static-libstdc++ -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1")
+          EOF
+
+      - name: Configurar e compilar mgba_libretro.dll
+        run: |
+          cmake -S mgba -B mgba/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/toolchain-xp-prescott.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLIBMGBA_ONLY=ON \
+            -DBUILD_LIBRETRO=ON \
+            -DUSE_ZLIB=OFF \
+            -DUSE_LIBZIP=OFF \
+            -DUSE_PNG=OFF \
+            -DUSE_SQLITE3=OFF \
+            -DUSE_FFMPEG=OFF \
+            -DUSE_LZMA=OFF \
+            -DUSE_EDITLINE=OFF \
+            -DUSE_LUA=OFF \
+            -DUSE_ELF=OFF \
+            -DCMAKE_SHARED_LIBRARY_PREFIX=""
+          cmake --build mgba/build --parallel "$(nproc)"
+
+      - name: Auditar mgba_libretro.dll para Windows XP
+        run: |
+          mkdir -p out
+          DLL="$(find mgba/build -name '*libretro.dll' | head -n 1)"
+          test -n "$DLL"
+          cp "$DLL" out/mgba_libretro.dll
+          BAD="$(i686-w64-mingw32-objdump -p out/mgba_libretro.dll | grep -iE 'GetTickCount64|bcrypt|SHGetKnownFolderPath|InitializeCriticalSectionEx|BCryptGenRandom|RegGetValueW|WSAPoll|inet_pton|inet_ntop|libwinpthread|libgcc_s|libstdc\+\+|ucrtbase|api-ms-win-|\s[a-zA-Z0-9_]+_s\s*$' || true)"
+          {
+            echo "=== Core: mgba_libretro.dll (origem: $DLL) ==="
+            ls -lh out/mgba_libretro.dll
+            echo ""
+            echo "=== Subsistema PE ==="
+            i686-w64-mingw32-objdump -p out/mgba_libretro.dll | grep -iE 'MajorSubsystemVersion|MinorSubsystemVersion'
+            echo ""
+            echo "=== DLLs importadas ==="
+            i686-w64-mingw32-objdump -p out/mgba_libretro.dll | grep -i 'DLL Name:' | sort -u
+            echo ""
+            echo "=== Simbolos/DLLs pos-XP ou *_s suspeitos ==="
+            echo "${BAD:-NENHUM ENCONTRADO}"
+          } | tee out/mgba-xp-audit.txt
+          test -z "$BAD"
+
+      - name: Publicar artefacto mgba
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-mgba-xp
+          path: out/
+          if-no-files-found: warn
