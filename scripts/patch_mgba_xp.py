@@ -61,7 +61,7 @@ if includes:
 cfg.write_text(ctxt, encoding="utf-8")
 print("PATCHED config.c")
 
-# 3. Shims XP para ConditionVariable em threading.h (replace ANTES de inserir)
+# 3. Shims XP para ConditionVariable em threading.h
 th = root / "include/mgba-util/platform/windows/threading.h"
 ttxt = th.read_text(encoding="utf-8", errors="replace")
 ttxt = re.sub(r"\bInitializeConditionVariable\s*\(", "xp_InitializeConditionVariable(", ttxt)
@@ -100,13 +100,23 @@ ttxt = ttxt[:m.start()] + "\n" + cond_shim + ttxt[m.start():]
 th.write_text(ttxt, encoding="utf-8")
 print("PATCHED threading.h")
 
-# 4. Shim XP para InitOnceExecuteOnce em src/core/log.c (replace ANTES de inserir)
-lg = root / "src/core/log.c"
-ltxt = lg.read_text(encoding="utf-8", errors="replace")
-ltxt = re.sub(r"\bInitOnceExecuteOnce\s*\(", "xp_InitOnceExecuteOnce(", ltxt)
+# 4. Shim global XP para InitOnceExecuteOnce (log.c, thread.c e qualquer outro ficheiro)
+for base_dir in ("src", "include"):
+    for p in sorted((root / base_dir).rglob("*")):
+        if p.suffix not in (".c", ".h"):
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        ntxt = re.sub(r"\bInitOnceExecuteOnce\s*\(", "xp_InitOnceExecuteOnce(", txt)
+        if ntxt != txt:
+            p.write_text(ntxt, encoding="utf-8")
+            print(f"PATCHED InitOnceExecuteOnce in {p}")
+
+cmn = root / "include/mgba-util/common.h"
+cmntxt = cmn.read_text(encoding="utf-8", errors="replace")
 once_shim = """
+#ifdef _WIN32
 typedef BOOL (WINAPI *XP_INIT_ONCE_FN)(INIT_ONCE*, PVOID, PVOID*);
-static BOOL xp_InitOnceExecuteOnce(INIT_ONCE* once, XP_INIT_ONCE_FN fn, PVOID param, PVOID* ctx) {
+static inline BOOL xp_InitOnceExecuteOnce(INIT_ONCE* once, XP_INIT_ONCE_FN fn, PVOID param, PVOID* ctx) {
     for (;;) {
         LONG state = InterlockedCompareExchange((LONG volatile*)&once->Ptr, 1, 0);
         if (state == 0) {
@@ -118,10 +128,11 @@ static BOOL xp_InitOnceExecuteOnce(INIT_ONCE* once, XP_INIT_ONCE_FN fn, PVOID pa
         Sleep(0);
     }
 }
+#endif
 """
-m = re.search(r"\n[^\n]*\b_setupTLS\s*\(", ltxt)
+m = re.search(r"^\s*#include\s*<(?:winsock2|windows)\.h>[^\n]*\n", cmntxt, re.MULTILINE)
 if not m:
-    raise SystemExit("ERRO: _setupTLS nao encontrado em log.c")
-ltxt = ltxt[:m.start()] + "\n" + once_shim + ltxt[m.start():]
-lg.write_text(ltxt, encoding="utf-8")
-print("PATCHED log.c")
+    raise SystemExit("ERRO: include winsock2/windows nao encontrado em common.h")
+cmntxt = cmntxt[:m.end()] + once_shim + cmntxt[m.end():]
+cmn.write_text(cmntxt, encoding="utf-8")
+print("ADDED xp_InitOnceExecuteOnce to common.h")
