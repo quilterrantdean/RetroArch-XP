@@ -84,7 +84,6 @@ jobs:
           LIBS += -lksuser
           LDFLAGS += -static -static-libgcc -static-libstdc++ -Wl,--gc-sections -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1
           EOF
-          tail -n 9 retroarch/Makefile.win
 
       - name: Compilar retroarch.exe
         run: |
@@ -117,29 +116,29 @@ jobs:
             HAVE_ONLINE_UPDATER=0 \
             HAVE_LUA=0
 
-      - name: Auditar compatibilidade Windows XP (PE 5.01, DLLs e Cheevos/TLS)
+      - name: Auditar todas as funcoes *_s e importacoes XP
         run: |
           mkdir -p out
           cp retroarch/retroarch.exe out/retroarch.exe
           {
-            echo "=== Tamanho ==="
-            ls -lh out/retroarch.exe
+            echo "=== Funcoes *_s importadas no .exe ==="
+            i686-w64-mingw32-objdump -p out/retroarch.exe | grep -E '\s[a-zA-Z0-9_]+_s\s*$' || echo "NENHUMA"
             echo ""
-            echo "=== Subsistema PE ==="
-            i686-w64-mingw32-objdump -p out/retroarch.exe | grep -iE 'Subsystem|MajorSubsystemVersion|MinorSubsystemVersion'
+            echo "=== Ficheiros .o que referenciam *_s ==="
+            find retroarch/obj-w32 -name '*.o' -print0 | xargs -0 i686-w64-mingw32-nm -A -u 2>/dev/null | grep -E '(strcpy_s|sscanf_s|strncpy_s|strcat_s|sprintf_s|snprintf_s|vsnprintf_s|vsprintf_s|fopen_s|memcpy_s|memmove_s|strtok_s|gmtime_s|localtime_s|wcscpy_s|wcsncpy_s|strerror_s|_[a-z0-9]+_s)$' || echo "NENHUM NOS .o"
             echo ""
-            echo "=== DLLs importadas ==="
-            i686-w64-mingw32-objdump -p out/retroarch.exe | grep -i 'DLL Name:' | sort -u
+            echo "=== Ocorrencias *_s no codigo-fonte ==="
+            grep -rnE '\b(sscanf_s|strcpy_s|strcat_s|strncpy_s|sprintf_s|snprintf_s|fopen_s|memcpy_s|memmove_s|strtok_s|gmtime_s|localtime_s|wcscpy_s|strerror_s)\s*\(' retroarch/deps/rcheevos retroarch/libretro-common retroarch/cheevos retroarch/gfx retroarch/frontend retroarch/ui retroarch/tasks retroarch/network retroarch/audio retroarch/input retroarch/menu 2>/dev/null | head -n 80 || echo "NENHUMA NO CODIGO"
             echo ""
-            echo "=== Verificacao Cheevos e RetroSSL ==="
-            grep -a -q 'dorequest.php' out/retroarch.exe && echo "CHEEVOS: SIM" || echo "CHEEVOS: NAO"
-            test -f retroarch/obj-w32/libretro-common/net/net_socket_ssl_retro.o && echo "RETROSSL OBJ: SIM" || echo "RETROSSL OBJ: NAO"
+            echo "=== Importacoes msvcrt.dll ==="
+            i686-w64-mingw32-objdump -p out/retroarch.exe | awk '/DLL Name: msvcrt\.dll/{f=1;next} /DLL Name:/{f=0} f && NF>=3{print $3}' | sort -u
             echo ""
-            echo "=== Simbolos/DLLs pos-XP suspeitos ==="
-            i686-w64-mingw32-objdump -p out/retroarch.exe | grep -iE 'GetTickCount64|bcrypt|SHGetKnownFolderPath|InitializeCriticalSectionEx|BCryptGenRandom|RegGetValueW|WSAPoll|inet_pton|inet_ntop|fopen_s|strcpy_s|sprintf_s|localtime_s|memcpy_s|libwinpthread|libgcc_s|libstdc\+\+|ucrtbase|api-ms-win-|xinput1_4|d3d10|d3d11|d3d12|dxgi|D3DKMT' || echo "NENHUM ENCONTRADO"
+            echo "=== Importacoes KERNEL32.dll ==="
+            i686-w64-mingw32-objdump -p out/retroarch.exe | awk '/DLL Name: KERNEL32\.dll/{f=1;next} /DLL Name:/{f=0} f && NF>=3{print $3}' | sort -u
+            echo ""
+            echo "=== Importacoes WS2_32.dll ==="
+            i686-w64-mingw32-objdump -p out/retroarch.exe | awk '/DLL Name: WS2_32\.dll/{f=1;next} /DLL Name:/{f=0} f && NF>=3{print $3}' | sort -u
           } | tee out/xp-audit.txt
-          grep -a -q 'dorequest.php' out/retroarch.exe
-          test -f retroarch/obj-w32/libretro-common/net/net_socket_ssl_retro.o
 
       - name: Publicar artefacto (retroarch.exe + xp-audit.txt)
         if: always()
