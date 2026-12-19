@@ -214,6 +214,7 @@ jobs:
       - name: Compilar retroarch.exe
         run: |
           cd retroarch
+          # The legacy fixed-function GL1 driver is separate from HAVE_OPENGL.
           make -f Makefile.win -j"$(nproc)" \
             CC=i686-w64-mingw32-gcc-win32 \
             CXX=i686-w64-mingw32-g++-win32 \
@@ -226,9 +227,11 @@ jobs:
             HAVE_OZONE=0 \
             HAVE_RGUI=1 \
             HAVE_OPENGL=1 \
+            HAVE_OPENGL1=1 \
             HAVE_D3D8=1 \
             HAVE_D3D9=1 \
             HAVE_DSOUND=1 \
+            HAVE_WAVEOUT=1 \
             HAVE_WINMM=1 \
             HAVE_XAUDIO=1 \
             HAVE_CHEEVOS=1 \
@@ -241,6 +244,13 @@ jobs:
             HAVE_7ZIP=1 \
             HAVE_ONLINE_UPDATER=0 \
             HAVE_LUA=0
+
+      - name: Confirmar backends GL1, D3D8 e WaveOut
+        run: |
+          test -f retroarch/obj-w32/gfx/drivers/gl1.o
+          test -f retroarch/obj-w32/gfx/drivers/d3d8.o
+          test -f retroarch/obj-w32/audio/drivers/waveout.o
+          echo "GL1, D3D8 e WaveOut foram compilados."
 
       - name: Auditar compatibilidade Windows XP (PE 5.01, DLLs, *_s e Cheevos/TLS)
         run: |
