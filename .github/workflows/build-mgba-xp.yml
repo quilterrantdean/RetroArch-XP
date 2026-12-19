@@ -30,13 +30,14 @@ jobs:
           cd mgba
           echo "Commit mgba: $(git rev-parse --short HEAD)"
 
-      - name: Ajustar mgba para Windows XP SP3 (WINVER e SHGetFolderPathW)
+      - name: Ajustar mgba para Windows XP SP3 (WINVER, SHGetFolderPathW, CV e InitOnce)
         run: |
           python3 - <<'PY'
           import pathlib, re
 
           root = pathlib.Path("mgba")
 
+          # 1. Alinhar _WIN32_WINNT / WINVER / NTDDI_VERSION para XP SP3 (0x0501)
           ver_pat = re.compile(r"(^\s*#\s*define\s+(?:_WIN32_WINNT|WINVER)\s+)0x[0-9a-fA-F]+")
           ntddi_pat = re.compile(r"(^\s*#\s*define\s+NTDDI_VERSION\s+)0x[0-9a-fA-F]+")
           for p in sorted(root.rglob("*")):
@@ -59,8 +60,10 @@ jobs:
               if changed:
                   p.write_text("".join(new_lines), encoding="utf-8")
 
+          # 2. Substituir SHGetKnownFolderPath (Vista+) por SHGetFolderPathW (XP) em config.c
           cfg = root / "src/core/config.c"
           ctxt = cfg.read_text(encoding="utf-8", errors="replace")
+          ctxt = ctxt.replace("WCHAR* home;", "WCHAR* home = NULL;", 1)
           target = "SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, NULL, &home);"
           if target in ctxt:
               replacement = """{
@@ -78,9 +81,74 @@ jobs:
                   pos = m[-1].end()
                   ctxt = ctxt[:pos] + header + ctxt[pos:]
               cfg.write_text(ctxt, encoding="utf-8")
-              print("PATCHED SHGetKnownFolderPath in src/core/config.c")
+              print("PATCHED config.c")
           else:
-              raise SystemExit("ERRO: linha SHGetKnownFolderPath nao encontrada em src/core/config.c")
+              raise SystemExit("ERRO: SHGetKnownFolderPath nao encontrado em config.c")
+
+          # 3. Shims XP para ConditionVariable em threading.h
+          th = root / "include/mgba-util/platform/windows/threading.h"
+          ttxt = th.read_text(encoding="utf-8", errors="replace")
+          cond_shim = """
+          static inline void xp_InitializeConditionVariable(CONDITION_VARIABLE* cv) {
+              cv->Ptr = CreateEvent(NULL, TRUE, FALSE, NULL);
+          }
+          static inline BOOL xp_SleepConditionVariableCS(CONDITION_VARIABLE* cv, CRITICAL_SECTION* cs, DWORD ms) {
+              HANDLE ev = (HANDLE)cv->Ptr;
+              DWORD res;
+              if (!ev) {
+                  HANDLE nev = CreateEvent(NULL, TRUE, FALSE, NULL);
+                  if (InterlockedCompareExchange((LONG volatile*)&cv->Ptr, (LONG)nev, 0) != 0 && nev) {
+                      CloseHandle(nev);
+                  }
+                  ev = (HANDLE)cv->Ptr;
+              }
+              if (!ev) return FALSE;
+              ResetEvent(ev);
+              LeaveCriticalSection(cs);
+              res = WaitForSingleObject(ev, ms);
+              EnterCriticalSection(cs);
+              return res == WAIT_OBJECT_0;
+          }
+          static inline void xp_WakeAllConditionVariable(CONDITION_VARIABLE* cv) {
+              if (cv->Ptr) SetEvent((HANDLE)cv->Ptr);
+          }
+          """
+          m = re.search(r"\n[^\n]*\bConditionInit\s*\(", ttxt)
+          if not m:
+              raise SystemExit("ERRO: ConditionInit nao encontrado em threading.h")
+          ttxt = ttxt[:m.start()] + "\n" + cond_shim + ttxt[m.start():]
+          ttxt = ttxt.replace("InitializeConditionVariable(", "xp_InitializeConditionVariable(")
+          ttxt = ttxt.replace("SleepConditionVariableCS(", "xp_SleepConditionVariableCS(")
+          ttxt = ttxt.replace("WakeAllConditionVariable(", "xp_WakeAllConditionVariable(")
+          ttxt = ttxt.replace("WakeConditionVariable(", "xp_WakeAllConditionVariable(")
+          th.write_text(ttxt, encoding="utf-8")
+          print("PATCHED threading.h")
+
+          # 4. Shim XP para InitOnceExecuteOnce em src/core/log.c
+          lg = root / "src/core/log.c"
+          ltxt = lg.read_text(encoding="utf-8", errors="replace")
+          once_shim = """
+          typedef BOOL (WINAPI *XP_INIT_ONCE_FN)(INIT_ONCE*, PVOID, PVOID*);
+          static BOOL xp_InitOnceExecuteOnce(INIT_ONCE* once, XP_INIT_ONCE_FN fn, PVOID param, PVOID* ctx) {
+              for (;;) {
+                  LONG state = InterlockedCompareExchange((LONG volatile*)&once->Ptr, 1, 0);
+                  if (state == 0) {
+                      BOOL ok = fn(once, param, ctx);
+                      InterlockedExchange((LONG volatile*)&once->Ptr, ok ? 2 : 0);
+                      return ok;
+                  }
+                  if (state == 2) return TRUE;
+                  Sleep(0);
+              }
+          }
+          """
+          m = re.search(r"\n[^\n]*\b_setupTLS\s*\(", ltxt)
+          if not m:
+              raise SystemExit("ERRO: _setupTLS nao encontrado em log.c")
+          ltxt = ltxt[:m.start()] + "\n" + once_shim + ltxt[m.start():]
+          ltxt = ltxt.replace("InitOnceExecuteOnce(", "xp_InitOnceExecuteOnce(")
+          lg.write_text(ltxt, encoding="utf-8")
+          print("PATCHED log.c")
           PY
 
       - name: Criar toolchain CMake XP SP3 + Prescott (-O2)
@@ -128,8 +196,8 @@ jobs:
           DLL="$(find mgba/build -name '*libretro.dll' | head -n 1)"
           test -n "$DLL"
           cp "$DLL" out/mgba_libretro.dll
-          i686-w64-mingw32-objdump -p out/mgba_libretro.dll | sed -n '/Import Tables/,$p' > out/mgba-imports.txt
-          BAD="$(grep -iE 'GetTickCount64|bcrypt|SHGetKnownFolderPath|InitializeCriticalSectionEx|BCryptGenRandom|RegGetValueW|WSAPoll|inet_pton|inet_ntop|libwinpthread|libgcc_s|libstdc\+\+|ucrtbase|api-ms-win-|\s[a-zA-Z0-9_]+_s\s*$' out/mgba-imports.txt || true)"
+          i686-w64-mingw32-objdump -p out/mgba_libretro.dll | sed -n '/The Import Tables/,$p' | head -n 300 > out/mgba-imports.txt
+          BAD="$(grep -iE 'GetTickCount64|GetThreadId|InitializeConditionVariable|SleepConditionVariableCS|WakeAllConditionVariable|WakeConditionVariable|InitOnceExecuteOnce|bcrypt|SHGetKnownFolderPath|InitializeCriticalSectionEx|BCryptGenRandom|RegGetValueW|WSAPoll|inet_pton|inet_ntop|libwinpthread|libgcc_s|libstdc\+\+|ucrtbase|api-ms-win-|\s[a-zA-Z0-9_]+_s\s*$' out/mgba-imports.txt || true)"
           {
             echo "=== Core: mgba_libretro.dll (origem: $DLL) ==="
             ls -lh out/mgba_libretro.dll
