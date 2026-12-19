@@ -27,19 +27,63 @@ jobs:
           git clone --depth 1 https://github.com/libretro/RetroArch.git retroarch
           cd retroarch
           echo "Commit RetroArch: $(git rev-parse --short HEAD)"
-          echo "=== Ocorrencias TLS/Cheevos/INCFLAGS em Makefile.common ==="
-          grep -nE 'HAVE_(RETROSSL|SSL|CRYPTO|CHEEVOS|KEYCHAIN|WASAPI)|INCFLAGS' Makefile.common | head -n 50 || true
 
-      - name: Ajustar Makefile.win para Windows XP SP3 e Prescott (-O2)
+      - name: Ajustar Makefile.win e criar shim clock_gettime XP
         run: |
+          cat <<'EOF' > retroarch/xp_clock_gettime.c
+          #include <windows.h>
+          #include <time.h>
+
+          int clock_gettime(int clk_id, struct timespec *tp)
+          {
+             if (!tp)
+                return -1;
+          #ifdef CLOCK_REALTIME
+             if (clk_id == CLOCK_REALTIME)
+          #else
+             if (clk_id == 0)
+          #endif
+             {
+                FILETIME ft;
+                ULARGE_INTEGER ui;
+                unsigned long long t;
+                GetSystemTimeAsFileTime(&ft);
+                ui.LowPart = ft.dwLowDateTime;
+                ui.HighPart = ft.dwHighDateTime;
+                t = ui.QuadPart - 116444736000000000ULL;
+                tp->tv_sec = (time_t)(t / 10000000ULL);
+                tp->tv_nsec = (long)((t % 10000000ULL) * 100ULL);
+                return 0;
+             }
+             else
+             {
+                static LARGE_INTEGER freq;
+                LARGE_INTEGER now;
+                if (freq.QuadPart == 0 && !QueryPerformanceFrequency(&freq))
+                {
+                   DWORD ms = GetTickCount();
+                   tp->tv_sec = (time_t)(ms / 1000UL);
+                   tp->tv_nsec = (long)((ms % 1000UL) * 1000000L);
+                   return 0;
+                }
+                QueryPerformanceCounter(&now);
+                tp->tv_sec = (time_t)((unsigned long long)now.QuadPart / (unsigned long long)freq.QuadPart);
+                tp->tv_nsec = (long)(((unsigned long long)(now.QuadPart % freq.QuadPart) * 1000000000ULL) / (unsigned long long)freq.QuadPart);
+                return 0;
+             }
+          }
+          EOF
+
           cat <<'EOF' >> retroarch/Makefile.win
 
           # --- Ajustes Windows XP SP3 (5.01) + Pentium 4 HT Prescott ---
           CFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
           CXXFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
+          RARCH_OBJ += $(OBJDIR)/gfx/common/d3dcompiler_common.o $(OBJDIR)/xp_clock_gettime.o
+          LIBS += -lksuser
           LDFLAGS += -static -static-libgcc -static-libstdc++ -Wl,--gc-sections -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1
           EOF
-          tail -n 6 retroarch/Makefile.win
+          tail -n 8 retroarch/Makefile.win
 
       - name: Compilar retroarch.exe
         run: |
