@@ -1,0 +1,110 @@
+name: Build Cores Windows XP (Prescott)
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/build-cores-xp.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mgba
+            repo: https://github.com/libretro/mgba.git
+            dir: mgba
+            makefile: Makefile.libretro
+            extra: ""
+          - name: gpsp
+            repo: https://github.com/libretro/gpsp.git
+            dir: gpsp
+            makefile: Makefile
+            extra: ""
+          - name: genesis_plus_gx
+            repo: https://github.com/libretro/Genesis-Plus-GX.git
+            dir: genesis_plus_gx
+            makefile: Makefile.libretro
+            extra: ""
+          - name: snes9x
+            repo: https://github.com/libretro/snes9x.git
+            dir: snes9x
+            makefile: libretro/Makefile
+            extra: "LTO="
+
+    steps:
+      - name: Instalar dependencias MinGW i686
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git make binutils-mingw-w64-i686 \
+            gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 \
+            mingw-w64-i686-dev
+
+      - name: Descarregar ${{ matrix.name }}
+        run: |
+          git clone --depth 1 "${{ matrix.repo }}" "${{ matrix.dir }}"
+          cd "${{ matrix.dir }}"
+          echo "Commit ${{ matrix.name }}: $(git rev-parse --short HEAD)"
+
+      - name: Ajustar Makefile para Windows XP SP3 e Prescott (-O2)
+        run: |
+          cat <<'EOF' >> "${{ matrix.dir }}/${{ matrix.makefile }}"
+
+          # --- Ajustes Windows XP SP3 (5.01) + Pentium 4 HT Prescott ---
+          CFLAGS += -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
+          CXXFLAGS += -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
+          LDFLAGS += -static-libgcc -static-libstdc++ -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1
+          EOF
+
+      - name: Compilar ${{ matrix.name }}
+        run: |
+          MF="${{ matrix.makefile }}"
+          MF_DIR="$(dirname "$MF")"
+          MF_NAME="$(basename "$MF")"
+          cd "${{ matrix.dir }}/$MF_DIR"
+          make -f "$MF_NAME" -j"$(nproc)" \
+            platform=win \
+            ARCH=x86 \
+            CC=i686-w64-mingw32-gcc-win32 \
+            CXX=i686-w64-mingw32-g++-win32 \
+            AR=i686-w64-mingw32-ar \
+            ${{ matrix.extra }}
+
+      - name: Auditar DLL para Windows XP
+        run: |
+          mkdir -p out
+          DLL="$(find "${{ matrix.dir }}" -maxdepth 3 -name '*_libretro.dll' | head -n 1)"
+          test -n "$DLL"
+          cp "$DLL" out/
+          OUT_DLL="out/$(basename "$DLL")"
+          BAD="$(i686-w64-mingw32-objdump -p "$OUT_DLL" | grep -iE 'GetTickCount64|bcrypt|SHGetKnownFolderPath|InitializeCriticalSectionEx|BCryptGenRandom|RegGetValueW|WSAPoll|inet_pton|inet_ntop|libwinpthread|libgcc_s|libstdc\+\+|ucrtbase|api-ms-win-|\s[a-zA-Z0-9_]+_s\s*$' || true)"
+          {
+            echo "=== Core: $(basename "$OUT_DLL") ==="
+            ls -lh "$OUT_DLL"
+            echo ""
+            echo "=== Subsistema PE ==="
+            i686-w64-mingw32-objdump -p "$OUT_DLL" | grep -iE 'MajorSubsystemVersion|MinorSubsystemVersion'
+            echo ""
+            echo "=== DLLs importadas ==="
+            i686-w64-mingw32-objdump -p "$OUT_DLL" | grep -i 'DLL Name:' | sort -u
+            echo ""
+            echo "=== Simbolos/DLLs pos-XP ou *_s suspeitos ==="
+            echo "${BAD:-NENHUM ENCONTRADO}"
+          } | tee "out/${{ matrix.name }}-xp-audit.txt"
+          test -z "$BAD"
+
+      - name: Publicar artefacto ${{ matrix.name }}
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ matrix.name }}-xp
+          path: out/
+          if-no-files-found: warn
