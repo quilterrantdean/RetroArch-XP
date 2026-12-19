@@ -18,7 +18,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            git make binutils-mingw-w64-i686 \
+            git make python3 binutils-mingw-w64-i686 \
             gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 \
             mingw-w64-i686-dev
 
@@ -28,11 +28,34 @@ jobs:
           cd retroarch
           echo "Commit RetroArch: $(git rev-parse --short HEAD)"
 
-      - name: Ajustar Makefile.win e criar shims XP (clock_gettime + sem *_s)
+      - name: Aplicar shims XP em rcheevos, clock_gettime e Makefile.win
         run: |
+          cat <<'EOF' > retroarch/xp_rcheevos_shims.h
+          #ifndef XP_RCHEEVOS_SHIMS_H
+          #define XP_RCHEEVOS_SHIMS_H
+          #include <stdarg.h>
+          #include <stddef.h>
+          #include <time.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          int xp_strcpy_s(char *dst, size_t dstsz, const char *src);
+          int xp_vsprintf_s(char *buf, size_t bufsz, const char *fmt, va_list ap);
+          int xp_vsnprintf_s(char *buf, size_t bufsz, size_t count, const char *fmt, va_list ap);
+          int xp_gmtime_s(struct tm *dst, const time_t *t);
+          #ifdef __cplusplus
+          }
+          #endif
+          #endif
+          EOF
+
           cat <<'EOF' > retroarch/xp_clock_gettime.c
           #include <windows.h>
+          #include <stdio.h>
+          #include <string.h>
           #include <time.h>
+          #include <stdarg.h>
+          #include "xp_rcheevos_shims.h"
 
           int clock_gettime(int clk_id, struct timespec *tp)
           {
@@ -72,157 +95,116 @@ jobs:
                 return 0;
              }
           }
-          EOF
 
-          cat <<'EOF' > retroarch/deps/rcheevos/src/xp_no_secure_crt.h
-          #ifndef XP_NO_SECURE_CRT_H
-          #define XP_NO_SECURE_CRT_H
-
-          #ifndef WIN32_LEAN_AND_MEAN
-          #define WIN32_LEAN_AND_MEAN
-          #endif
-          #include <stdio.h>
-          #include <string.h>
-          #include <stdarg.h>
-          #include <time.h>
-          #include <windows.h>
-
-          static __inline__ int xp_strcpy_s(char *dst, size_t sz, const char *src)
+          int xp_strcpy_s(char *dst, size_t dstsz, const char *src)
           {
-             if (!dst || sz == 0)
-                return -1;
+             size_t len;
+             if (!dst || dstsz == 0)
+                return 22;
              if (!src)
              {
                 dst[0] = '\0';
-                return -1;
+                return 22;
              }
-             strncpy(dst, src, sz - 1);
-             dst[sz - 1] = '\0';
+             len = strlen(src);
+             if (len >= dstsz)
+             {
+                dst[0] = '\0';
+                return 34;
+             }
+             memcpy(dst, src, len + 1);
              return 0;
           }
 
-          static __inline__ int xp_fopen_s(FILE **pfp, const char *path, const char *mode)
+          int xp_vsprintf_s(char *buf, size_t bufsz, const char *fmt, va_list ap)
           {
-             if (!pfp)
+             int r;
+             if (!buf || bufsz == 0 || !fmt)
                 return -1;
-             *pfp = fopen(path, mode);
-             return *pfp ? 0 : -1;
+             r = vsnprintf(buf, bufsz, fmt, ap);
+             buf[bufsz - 1] = '\0';
+             if (r < 0 || (size_t)r >= bufsz)
+                return -1;
+             return r;
           }
 
-          static __inline__ int xp_gmtime_s(struct tm *out, const time_t *t)
+          int xp_vsnprintf_s(char *buf, size_t bufsz, size_t count, const char *fmt, va_list ap)
           {
-             static const unsigned short mdays[12] = {0,31,59,90,120,151,181,212,243,273,304,334};
-             long long t100;
-             ULARGE_INTEGER ui;
-             FILETIME ft;
-             SYSTEMTIME st;
-             int leap;
-             if (!out || !t)
+             int r;
+             size_t limit;
+             if (!buf || bufsz == 0 || !fmt)
                 return -1;
-             t100 = (long long)(*t) * 10000000LL + 116444736000000000LL;
-             if (t100 < 0)
+             limit = bufsz;
+             if (count != (size_t)-1 && count < limit - 1)
+                limit = count + 1;
+             r = vsnprintf(buf, limit, fmt, ap);
+             buf[bufsz - 1] = '\0';
+             if (r < 0 || (size_t)r >= bufsz)
                 return -1;
-             ui.QuadPart = (unsigned long long)t100;
-             ft.dwLowDateTime = ui.LowPart;
-             ft.dwHighDateTime = ui.HighPart;
-             if (!FileTimeToSystemTime(&ft, &st))
-                return -1;
-             memset(out, 0, sizeof(*out));
-             out->tm_sec = st.wSecond;
-             out->tm_min = st.wMinute;
-             out->tm_hour = st.wHour;
-             out->tm_mday = st.wDay;
-             out->tm_mon = st.wMonth - 1;
-             out->tm_year = st.wYear - 1900;
-             out->tm_wday = st.wDayOfWeek;
-             leap = (st.wYear % 4 == 0 && (st.wYear % 100 != 0 || st.wYear % 400 == 0));
-             out->tm_yday = mdays[st.wMonth - 1] + st.wDay - 1 + (leap && st.wMonth > 2 ? 1 : 0);
+             return r;
+          }
+
+          int xp_gmtime_s(struct tm *dst, const time_t *t)
+          {
+             struct tm *src;
+             if (!dst || !t)
+                return 22;
+             src = gmtime(t);
+             if (!src)
+                return 22;
+             *dst = *src;
              return 0;
           }
-
-          static __inline__ int xp_gmtime32_s(struct tm *out, const __time32_t *t)
-          {
-             time_t tt;
-             if (!t)
-                return -1;
-             tt = (time_t)(*t);
-             return xp_gmtime_s(out, &tt);
-          }
-
-          static __inline__ int xp_vsnprintf_s(char *dst, size_t sz, size_t count, const char *fmt, va_list ap)
-          {
-             size_t lim;
-             int r;
-             if (!dst || sz == 0)
-                return -1;
-             lim = (count == (size_t)-1 || count >= sz) ? sz : (count + 1);
-             r = vsnprintf(dst, lim, fmt, ap);
-             dst[lim - 1] = '\0';
-             return r;
-          }
-
-          static __inline__ int xp_vsprintf_s(char *dst, size_t sz, const char *fmt, va_list ap)
-          {
-             int r;
-             if (!dst || sz == 0)
-                return -1;
-             r = vsnprintf(dst, sz, fmt, ap);
-             dst[sz - 1] = '\0';
-             return r;
-          }
-
-          static __inline__ int xp_sprintf_s(char *dst, size_t sz, const char *fmt, ...)
-          {
-             va_list ap;
-             int r;
-             va_start(ap, fmt);
-             r = xp_vsprintf_s(dst, sz, fmt, ap);
-             va_end(ap);
-             return r;
-          }
-
-          static __inline__ int xp_snprintf_s(char *dst, size_t sz, size_t count, const char *fmt, ...)
-          {
-             va_list ap;
-             int r;
-             va_start(ap, count);
-             r = xp_vsnprintf_s(dst, sz, count, fmt, ap);
-             va_end(ap);
-             return r;
-          }
-
-          #undef sscanf_s
-          #define sscanf_s sscanf
-          #undef strcpy_s
-          #define strcpy_s xp_strcpy_s
-          #undef fopen_s
-          #define fopen_s xp_fopen_s
-          #undef gmtime_s
-          #define gmtime_s xp_gmtime_s
-          #undef _gmtime32_s
-          #define _gmtime32_s xp_gmtime32_s
-          #undef vsnprintf_s
-          #define vsnprintf_s xp_vsnprintf_s
-          #undef _vsnprintf_s
-          #define _vsnprintf_s xp_vsnprintf_s
-          #undef vsprintf_s
-          #define vsprintf_s xp_vsprintf_s
-          #undef sprintf_s
-          #define sprintf_s xp_sprintf_s
-          #undef snprintf_s
-          #define snprintf_s xp_snprintf_s
-          #undef _snprintf_s
-          #define _snprintf_s xp_snprintf_s
-
-          #endif
           EOF
+
+          python3 - <<'PY'
+          import pathlib, re
+
+          repl = {
+              "sscanf_s": "sscanf",
+              "strcpy_s": "xp_strcpy_s",
+              "vsprintf_s": "xp_vsprintf_s",
+              "_vsnprintf_s": "xp_vsnprintf_s",
+              "vsnprintf_s": "xp_vsnprintf_s",
+              "gmtime_s": "xp_gmtime_s",
+              "_gmtime32_s": "xp_gmtime_s",
+          }
+          pat = re.compile(r"\b(" + "|".join(re.escape(k) for k in repl) + r")\s*\(")
+          def_pat = re.compile(r"^(\s*#\s*(?:define|undef)\s+\w+)(.*)$", re.DOTALL)
+
+          def fix_text(s):
+              return pat.sub(lambda m: repl[m.group(1)] + "(", s)
+
+          root = pathlib.Path("retroarch/deps/rcheevos/src")
+          for p in sorted(root.rglob("*")):
+              if p.suffix not in (".c", ".h"):
+                  continue
+              orig = p.read_text(encoding="utf-8", errors="replace")
+              out_lines = []
+              changed = []
+              for idx, line in enumerate(orig.splitlines(True), 1):
+                  m = def_pat.match(line)
+                  if m:
+                      new_line = m.group(1) + fix_text(m.group(2))
+                  else:
+                      new_line = fix_text(line)
+                  if new_line != line:
+                      changed.append((idx, line.rstrip(), new_line.rstrip()))
+                  out_lines.append(new_line)
+              if changed:
+                  p.write_text("".join(out_lines), encoding="utf-8")
+                  print(f"PATCHED {p}:")
+                  for idx, old, new in changed:
+                      print(f"  L{idx}: {old}")
+                      print(f"     -> {new}")
+          PY
 
           cat <<'EOF' >> retroarch/Makefile.win
 
           # --- Ajustes Windows XP SP3 (5.01) + Pentium 4 HT Prescott ---
           CFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
           CXXFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
-          $(OBJDIR)/deps/rcheevos/%.o: CFLAGS += -include deps/rcheevos/src/xp_no_secure_crt.h
+          $(OBJDIR)/deps/rcheevos/%.o: CFLAGS += -include xp_rcheevos_shims.h
           $(TARGET): $(OBJDIR)/gfx/common/d3dcompiler_common.o $(OBJDIR)/xp_clock_gettime.o
           RARCH_OBJ += $(OBJDIR)/gfx/common/d3dcompiler_common.o $(OBJDIR)/xp_clock_gettime.o
           LIBS += -lksuser
@@ -260,10 +242,11 @@ jobs:
             HAVE_ONLINE_UPDATER=0 \
             HAVE_LUA=0
 
-      - name: Auditar compatibilidade Windows XP (PE 5.01, zero *_s e Cheevos/TLS)
+      - name: Auditar compatibilidade Windows XP (PE 5.01, DLLs, *_s e Cheevos/TLS)
         run: |
           mkdir -p out
           cp retroarch/retroarch.exe out/retroarch.exe
+          BAD_S="$(i686-w64-mingw32-objdump -p out/retroarch.exe | grep -E '\s[a-zA-Z0-9_]+_s\s*$' || true)"
           {
             echo "=== Tamanho ==="
             ls -lh out/retroarch.exe
@@ -279,16 +262,11 @@ jobs:
             test -f retroarch/obj-w32/libretro-common/net/net_socket_ssl_retro.o && echo "RETROSSL OBJ: SIM" || echo "RETROSSL OBJ: NAO"
             echo ""
             echo "=== Funcoes *_s importadas no .exe ==="
-            i686-w64-mingw32-objdump -p out/retroarch.exe | grep -E '\s[a-zA-Z0-9_]+_s\s*$' || echo "NENHUMA"
+            echo "${BAD_S:-NENHUMA}"
           } | tee out/xp-audit.txt
+          test -z "$BAD_S"
           grep -a -q 'dorequest.php' out/retroarch.exe
           test -f retroarch/obj-w32/libretro-common/net/net_socket_ssl_retro.o
-          BAD_S=$(i686-w64-mingw32-objdump -p out/retroarch.exe | grep -E '\s[a-zA-Z0-9_]+_s\s*$' || true)
-          if [ -n "$BAD_S" ]; then
-            echo "FALHA: ainda existem funcoes *_s importadas:"
-            echo "$BAD_S"
-            exit 1
-          fi
 
       - name: Publicar artefacto (retroarch.exe + xp-audit.txt)
         if: always()
