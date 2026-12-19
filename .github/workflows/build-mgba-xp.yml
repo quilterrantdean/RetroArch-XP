@@ -20,7 +20,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            git cmake ninja-build binutils-mingw-w64-i686 \
+            git cmake ninja-build python3 binutils-mingw-w64-i686 \
             gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 \
             mingw-w64-i686-dev
 
@@ -29,7 +29,59 @@ jobs:
           git clone --depth 1 https://github.com/libretro/mgba.git mgba
           cd mgba
           echo "Commit mgba: $(git rev-parse --short HEAD)"
-          ls -la
+
+      - name: Ajustar mgba para Windows XP SP3 (WINVER e SHGetFolderPathW)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+
+          root = pathlib.Path("mgba")
+
+          ver_pat = re.compile(r"(^\s*#\s*define\s+(?:_WIN32_WINNT|WINVER)\s+)0x[0-9a-fA-F]+")
+          ntddi_pat = re.compile(r"(^\s*#\s*define\s+NTDDI_VERSION\s+)0x[0-9a-fA-F]+")
+          for p in sorted(root.rglob("*")):
+              if p.suffix not in (".c", ".h", ".cmake") and p.name != "CMakeLists.txt":
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="replace")
+              new_lines = []
+              changed = False
+              for line in txt.splitlines(True):
+                  if any(k in line for k in ("_WIN32_WINNT", "WINVER", "NTDDI_VERSION")):
+                      nl = ver_pat.sub(r"\g<1>0x0501", line)
+                      nl = ntddi_pat.sub(r"\g<1>0x05010300", nl)
+                      nl = re.sub(r"(-D(?:_WIN32_WINNT|WINVER)=)0x[0-9a-fA-F]+", r"\g<1>0x0501", nl)
+                      if nl != line:
+                          print(f"WINVER PATCH {p}: {line.strip()} -> {nl.strip()}")
+                          changed = True
+                      new_lines.append(nl)
+                  else:
+                      new_lines.append(line)
+              if changed:
+                  p.write_text("".join(new_lines), encoding="utf-8")
+
+          cfg = root / "src/core/config.c"
+          ctxt = cfg.read_text(encoding="utf-8", errors="replace")
+          target = "SHGetKnownFolderPath(&FOLDERID_RoamingAppData, 0, NULL, &home);"
+          if target in ctxt:
+              replacement = """{
+              WCHAR _xp_buf[MAX_PATH];
+              if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, _xp_buf))) {
+                  size_t _xp_len = wcslen(_xp_buf) + 1;
+                  home = (PWSTR)CoTaskMemAlloc(_xp_len * sizeof(WCHAR));
+                  if (home) memcpy(home, _xp_buf, _xp_len * sizeof(WCHAR));
+              }
+          }"""
+              ctxt = ctxt.replace(target, replacement, 1)
+              header = "\n#ifdef _WIN32\n#include <shlobj.h>\n#include <objbase.h>\n#include <wchar.h>\n#include <string.h>\n#endif\n"
+              m = list(re.finditer(r"^\s*#include\b[^\n]*\n", ctxt, re.MULTILINE))
+              if m:
+                  pos = m[-1].end()
+                  ctxt = ctxt[:pos] + header + ctxt[pos:]
+              cfg.write_text(ctxt, encoding="utf-8")
+              print("PATCHED SHGetKnownFolderPath in src/core/config.c")
+          else:
+              raise SystemExit("ERRO: linha SHGetKnownFolderPath nao encontrada em src/core/config.c")
+          PY
 
       - name: Criar toolchain CMake XP SP3 + Prescott (-O2)
         run: |
@@ -54,6 +106,8 @@ jobs:
           cmake -S mgba -B mgba/build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/toolchain-xp-prescott.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
             -DLIBMGBA_ONLY=ON \
             -DBUILD_LIBRETRO=ON \
             -DUSE_ZLIB=OFF \
@@ -74,7 +128,8 @@ jobs:
           DLL="$(find mgba/build -name '*libretro.dll' | head -n 1)"
           test -n "$DLL"
           cp "$DLL" out/mgba_libretro.dll
-          BAD="$(i686-w64-mingw32-objdump -p out/mgba_libretro.dll | grep -iE 'GetTickCount64|bcrypt|SHGetKnownFolderPath|InitializeCriticalSectionEx|BCryptGenRandom|RegGetValueW|WSAPoll|inet_pton|inet_ntop|libwinpthread|libgcc_s|libstdc\+\+|ucrtbase|api-ms-win-|\s[a-zA-Z0-9_]+_s\s*$' || true)"
+          i686-w64-mingw32-objdump -p out/mgba_libretro.dll | sed -n '/Import Tables/,$p' > out/mgba-imports.txt
+          BAD="$(grep -iE 'GetTickCount64|bcrypt|SHGetKnownFolderPath|InitializeCriticalSectionEx|BCryptGenRandom|RegGetValueW|WSAPoll|inet_pton|inet_ntop|libwinpthread|libgcc_s|libstdc\+\+|ucrtbase|api-ms-win-|\s[a-zA-Z0-9_]+_s\s*$' out/mgba-imports.txt || true)"
           {
             echo "=== Core: mgba_libretro.dll (origem: $DLL) ==="
             ls -lh out/mgba_libretro.dll
@@ -83,7 +138,7 @@ jobs:
             i686-w64-mingw32-objdump -p out/mgba_libretro.dll | grep -iE 'MajorSubsystemVersion|MinorSubsystemVersion'
             echo ""
             echo "=== DLLs importadas ==="
-            i686-w64-mingw32-objdump -p out/mgba_libretro.dll | grep -i 'DLL Name:' | sort -u
+            grep -i 'DLL Name:' out/mgba-imports.txt | sort -u
             echo ""
             echo "=== Simbolos/DLLs pos-XP ou *_s suspeitos ==="
             echo "${BAD:-NENHUM ENCONTRADO}"
