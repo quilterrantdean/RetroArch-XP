@@ -228,6 +228,7 @@ jobs:
             HAVE_RGUI=1 \
             HAVE_OPENGL=1 \
             HAVE_OPENGL1=1 \
+            HAVE_GLSL=1 \
             HAVE_D3D8=1 \
             HAVE_D3D9=1 \
             HAVE_DSOUND=1 \
@@ -245,12 +246,14 @@ jobs:
             HAVE_ONLINE_UPDATER=0 \
             HAVE_LUA=0
 
-      - name: Confirmar backends GL1, D3D8 e WaveOut
+      - name: Confirmar backends GL, GL1, D3D8 e WaveOut
         run: |
+          test -f retroarch/obj-w32/gfx/drivers/gl2.o
+          test -f retroarch/obj-w32/gfx/drivers_shader/shader_glsl.o
           test -f retroarch/obj-w32/gfx/drivers/gl1.o
           test -f retroarch/obj-w32/gfx/drivers/d3d8.o
           test -f retroarch/obj-w32/audio/drivers/waveout.o
-          echo "GL1, D3D8 e WaveOut foram compilados."
+          echo "GL/GLSL, GL1, D3D8 e WaveOut foram compilados."
 
       - name: Auditar compatibilidade Windows XP (PE 5.01, DLLs, *_s e Cheevos/TLS)
         run: |
