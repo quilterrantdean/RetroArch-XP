@@ -1250,6 +1250,7 @@ jobs:
             HAVE_IFINFO=1 \
             HAVE_NETPLAYDISCOVERY=1 \
             HAVE_STATIC_VIDEO_FILTERS=1 \
+            HAVE_STATIC_AUDIO_FILTERS=1 \
             HAVE_7ZIP=1 \
             HAVE_ONLINE_UPDATER=0 \
             HAVE_LUA=0
@@ -1276,6 +1277,12 @@ jobs:
           test -f retroarch/obj-w32/gfx/video_filters/crop_borders.o
           test -f retroarch/obj-w32/gfx/video_filters/ntsc.o
           test -f retroarch/obj-w32/gfx/video_filters/ntsc_crt.o
+          test -f retroarch/obj-w32/libretro-common/audio/dsp_filter.o
+          test -f retroarch/obj-w32/libretro-common/audio/dsp_filters/bitcrusher.o
+          test -f retroarch/obj-w32/libretro-common/audio/dsp_filters/eq.o
+          test -f retroarch/obj-w32/libretro-common/audio/dsp_filters/reverb.o
+          test -f retroarch/obj-w32/libretro-common/audio/dsp_filters/reverb_early.o
+          test -f retroarch/obj-w32/libretro-common/audio/dsp_filters/wsolapitchtempo.o
           test -f retroarch/gfx/common/xp_d3d_npot.h
           grep -q 'xp_d3d_npot.h' retroarch/gfx/drivers/d3d8.c
           grep -q 'xp_d3d_npot.h' retroarch/gfx/drivers/d3d9hlsl.c
@@ -1285,7 +1292,7 @@ jobs:
           grep -q 'resolve_state' retroarch/libretro-common/net/net_http.c
           grep -q 'sthread_detach' retroarch/libretro-common/net/net_http.c
           grep -q 'SO_SNDTIMEO' retroarch/libretro-common/net/net_socket_ssl_retro.c
-          echo "GL/GLSL, GL1, D3D8, WaveOut, widgets Cheevos, descodificador OGG, fix NPOT/mipmaps D3D8/D3D9, 33 filtros .filt embutidos e timeouts RetroSSL/DNS foram compilados."
+          echo "GL/GLSL, GL1, D3D8, WaveOut, widgets Cheevos, descodificador OGG, fix NPOT/mipmaps D3D8/D3D9, 33 filtros .filt embutidos, 15 filtros audio DSP embutidos e timeouts RetroSSL/DNS foram compilados."
 
       - name: Auditar compatibilidade Windows XP (PE 5.01, DLLs, *_s e Cheevos/TLS)
         run: |
@@ -1309,6 +1316,7 @@ jobs:
             test -f retroarch/obj-w32/libretro-common/formats/vorbis/rvorbis.o && echo "OGG/Vorbis decoder OBJ: SIM" || echo "OGG/Vorbis decoder OBJ: NAO"
             test -f retroarch/obj-w32/libretro-common/net/net_socket_ssl_retro.o && echo "RETROSSL OBJ: SIM" || echo "RETROSSL OBJ: NAO"
             test -f retroarch/obj-w32/gfx/video_filters/ntsc_crt.o && echo "SoftFilters embutidos (33): SIM" || echo "SoftFilters embutidos (33): NAO"
+            test -f retroarch/obj-w32/libretro-common/audio/dsp_filters/wsolapitchtempo.o && echo "Filtros audio DSP embutidos (15): SIM" || echo "Filtros audio DSP embutidos (15): NAO"
             grep -q 'sthread_detach' retroarch/libretro-common/net/net_http.c && echo "DNS detach no exit: SIM" || echo "DNS detach no exit: NAO"
             echo ""
             echo "=== Funcoes *_s importadas no .exe ==="
@@ -1326,6 +1334,9 @@ jobs:
           test -f retroarch/obj-w32/gfx/video_filters/scanline2x.o
           test -f retroarch/obj-w32/gfx/video_filters/grid4x.o
           test -f retroarch/obj-w32/gfx/video_filters/ntsc_crt.o
+          test -f retroarch/obj-w32/libretro-common/audio/dsp_filters/bitcrusher.o
+          test -f retroarch/obj-w32/libretro-common/audio/dsp_filters/eq.o
+          test -f retroarch/obj-w32/libretro-common/audio/dsp_filters/wsolapitchtempo.o
 
       - name: Publicar artefacto (retroarch.exe + xp-audit.txt)
         if: always()
