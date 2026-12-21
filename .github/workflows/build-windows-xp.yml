@@ -211,6 +211,626 @@ jobs:
           LDFLAGS += -static -static-libgcc -static-libstdc++ -Wl,--gc-sections -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1
           EOF
 
+      - name: Corrigir icones NPOT e mipmaps em D3D8/D3D9 (FX 5200 / Windows XP)
+        run: |
+          cat <<'EOF' > retroarch/gfx/common/xp_d3d_npot.h
+          #ifndef XP_D3D_NPOT_H
+          #define XP_D3D_NPOT_H
+
+          #include <stddef.h>
+          #include <stdint.h>
+
+          static __inline int xp_is_pow2(unsigned v)
+          {
+             return v != 0u && (v & (v - 1u)) == 0u;
+          }
+
+          static __inline unsigned xp_pow2_clamp(unsigned v, unsigned max_dim)
+          {
+             unsigned p = 1u;
+             while (p < v && p < 0x80000000u)
+                p <<= 1;
+             if (max_dim > 0u)
+             {
+                while (p > max_dim && p > 1u)
+                   p >>= 1;
+             }
+             return p;
+          }
+
+          /* Channel-independent bilinear resample for packed 32-bit pixels (ARGB/BGRA/RGBA). */
+          static __inline void xp_bilinear_resample_u32(
+                uint32_t *dst, unsigned dst_pitch_px,
+                unsigned dst_w, unsigned dst_h,
+                const uint32_t *src, unsigned src_w, unsigned src_h)
+          {
+             unsigned x, y;
+             long long max_sx, max_sy;
+             if (!dst || !src || !dst_w || !dst_h || !src_w || !src_h)
+                return;
+             max_sx = (long long)(src_w - 1u) << 16;
+             max_sy = (long long)(src_h - 1u) << 16;
+             for (y = 0; y < dst_h; y++)
+             {
+                long long sy = ((long long)(2u * y + 1u) * (long long)src_h - (long long)dst_h)
+                   * 32768LL / (long long)dst_h;
+                unsigned y0, y1, fy, wy0, wy1;
+                const uint32_t *row0, *row1;
+                uint32_t *out = dst + (size_t)y * (size_t)dst_pitch_px;
+                if (sy < 0)
+                   sy = 0;
+                else if (sy > max_sy)
+                   sy = max_sy;
+                y0 = (unsigned)(sy >> 16);
+                y1 = (y0 + 1u < src_h) ? (y0 + 1u) : (src_h - 1u);
+                fy = (unsigned)((sy >> 8) & 0xFFu);
+                wy0 = 256u - fy;
+                wy1 = fy;
+                row0 = src + (size_t)y0 * (size_t)src_w;
+                row1 = src + (size_t)y1 * (size_t)src_w;
+                for (x = 0; x < dst_w; x++)
+                {
+                   long long sx = ((long long)(2u * x + 1u) * (long long)src_w - (long long)dst_w)
+                      * 32768LL / (long long)dst_w;
+                   unsigned x0, x1, fx, wx0, wx1;
+                   unsigned w00, w10, w01, w11;
+                   uint32_t p00, p10, p01, p11;
+                   unsigned b, g, r, a;
+                   if (sx < 0)
+                      sx = 0;
+                   else if (sx > max_sx)
+                      sx = max_sx;
+                   x0 = (unsigned)(sx >> 16);
+                   x1 = (x0 + 1u < src_w) ? (x0 + 1u) : (src_w - 1u);
+                   fx = (unsigned)((sx >> 8) & 0xFFu);
+                   wx0 = 256u - fx;
+                   wx1 = fx;
+                   w00 = wx0 * wy0;
+                   w10 = wx1 * wy0;
+                   w01 = wx0 * wy1;
+                   w11 = wx1 * wy1;
+                   p00 = row0[x0];
+                   p10 = row0[x1];
+                   p01 = row1[x0];
+                   p11 = row1[x1];
+                   b = ((p00 & 0xFFu) * w00 + (p10 & 0xFFu) * w10
+                      + (p01 & 0xFFu) * w01 + (p11 & 0xFFu) * w11 + 32768u) >> 16;
+                   g = (((p00 >> 8) & 0xFFu) * w00 + ((p10 >> 8) & 0xFFu) * w10
+                      + ((p01 >> 8) & 0xFFu) * w01 + ((p11 >> 8) & 0xFFu) * w11 + 32768u) >> 16;
+                   r = (((p00 >> 16) & 0xFFu) * w00 + ((p10 >> 16) & 0xFFu) * w10
+                      + ((p01 >> 16) & 0xFFu) * w01 + ((p11 >> 16) & 0xFFu) * w11 + 32768u) >> 16;
+                   a = (((p00 >> 24) & 0xFFu) * w00 + ((p10 >> 24) & 0xFFu) * w10
+                      + ((p01 >> 24) & 0xFFu) * w01 + ((p11 >> 24) & 0xFFu) * w11 + 32768u) >> 16;
+                   out[x] = b | (g << 8) | (r << 16) | (a << 24);
+                }
+             }
+          }
+
+          #endif
+          EOF
+
+          python3 - <<'PY'
+          import pathlib, textwrap
+
+          def replace_exact(path_str, old, new, label):
+              p = pathlib.Path(path_str)
+              text = p.read_text(encoding="utf-8", errors="replace")
+              count = text.count(old)
+              if count != 1:
+                  raise RuntimeError(f"{label}: expected 1 match in {p}, found {count}")
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"PATCHED {label} ({p})")
+
+          # 1. D3D8: include helper, force MIPFILTER=NONE in widget/menu draws,
+          #    create level-1 textures only (never full unpopulated mip chain),
+          #    and resample NPOT textures to power-of-two when required or on CreateTexture failure.
+          d3d8_path = "retroarch/gfx/drivers/d3d8.c"
+          replace_exact(
+              d3d8_path,
+              "#include <retro_math.h>",
+              '#include <retro_math.h>\n#include "../common/xp_d3d_npot.h"',
+              "d3d8 include xp_d3d_npot.h",
+          )
+          replace_exact(
+              d3d8_path,
+              "      IDirect3DDevice8_SetTextureStageState(dev, 0,\n"
+              "            (D3DTEXTURESTAGESTATETYPE)D3DTSS_MAGFILTER, D3DTEXF_LINEAR);",
+              "      IDirect3DDevice8_SetTextureStageState(dev, 0,\n"
+              "            (D3DTEXTURESTAGESTATETYPE)D3DTSS_MAGFILTER, D3DTEXF_LINEAR);\n"
+              "      IDirect3DDevice8_SetTextureStageState(dev, 0,\n"
+              "            (D3DTEXTURESTAGESTATETYPE)D3DTSS_MIPFILTER, D3DTEXF_NONE);",
+              "d3d8 gfx_display mipfilter none",
+          )
+          replace_exact(
+              d3d8_path,
+              textwrap.dedent("""\
+                  static void d3d8_video_texture_load_d3d(
+                        struct d3d8_texture_info *info,
+                        uintptr_t *id)
+                  {
+                     D3DLOCKED_RECT d3dlr;
+                     unsigned usage            = 0;
+                     d3d8_video_t *d3d         = (d3d8_video_t*)info->userdata;
+                     struct texture_image *ti  = (struct texture_image*)info->data;
+                     LPDIRECT3DTEXTURE8 tex    = (LPDIRECT3DTEXTURE8)d3d8_texture_new(d3d->dev,
+                                 ti->width, ti->height, 0,
+                                 usage, D3D8_ARGB8888_FORMAT,
+                                 D3DPOOL_MANAGED, 0, 0, 0,
+                                 NULL, NULL, false);
+
+                     if (!tex)
+                        return;
+
+                     if (IDirect3DTexture8_LockRect(tex, 0, &d3dlr, NULL, D3DLOCK_NOSYSLOCK) ==
+                           D3D_OK)
+                     {
+                        unsigned i;
+                        uint32_t       *dst = (uint32_t*)(d3dlr.pBits);
+                        const uint32_t *src = ti->pixels;
+                        unsigned      pitch = d3dlr.Pitch >> 2;
+
+                        for (i = 0; i < ti->height; i++, dst += pitch, src += ti->width)
+                           memcpy(dst, src, ti->width << 2);
+                        IDirect3DTexture8_UnlockRect(tex, 0);
+                     }
+
+                     *id = (uintptr_t)tex;
+                  }"""),
+              textwrap.dedent("""\
+                  static void d3d8_video_texture_load_d3d(
+                        struct d3d8_texture_info *info,
+                        uintptr_t *id)
+                  {
+                     D3DLOCKED_RECT d3dlr;
+                     D3DCAPS8 caps;
+                     unsigned usage            = 0;
+                     unsigned tex_w, tex_h;
+                     unsigned max_w            = 0;
+                     unsigned max_h            = 0;
+                     bool is_pow2;
+                     bool need_pow2            = false;
+                     bool cond_npot            = false;
+                     d3d8_video_t *d3d         = (d3d8_video_t*)info->userdata;
+                     struct texture_image *ti  = (struct texture_image*)info->data;
+                     LPDIRECT3DTEXTURE8 tex    = NULL;
+
+                     if (!d3d || !d3d->dev || !ti || !ti->pixels || !ti->width || !ti->height)
+                        return;
+
+                     tex_w   = ti->width;
+                     tex_h   = ti->height;
+                     is_pow2 = xp_is_pow2(tex_w) && xp_is_pow2(tex_h);
+
+                     if (SUCCEEDED(IDirect3DDevice8_GetDeviceCaps(d3d->dev, &caps)))
+                     {
+                        need_pow2 = (caps.TextureCaps & D3DPTEXTURECAPS_POW2) != 0;
+                        cond_npot = (caps.TextureCaps & D3DPTEXTURECAPS_NONPOW2CONDITIONAL) != 0;
+                        max_w     = caps.MaxTextureWidth;
+                        max_h     = caps.MaxTextureHeight;
+                     }
+
+                     /* Use miplevels=1 (only level 0 is uploaded). Full mip chains (0) fail
+                      * CreateTexture on NPOT dimensions under D3DPTEXTURECAPS_POW2 GPUs (e.g. FX 5200). */
+                     if (is_pow2 || !need_pow2 || cond_npot)
+                     {
+                        tex = (LPDIRECT3DTEXTURE8)d3d8_texture_new(d3d->dev,
+                                    tex_w, tex_h, 1,
+                                    usage, D3D8_ARGB8888_FORMAT,
+                                    D3DPOOL_MANAGED, 0, 0, 0,
+                                    NULL, NULL, false);
+                     }
+
+                     if (!tex && !is_pow2)
+                     {
+                        tex_w = xp_pow2_clamp(ti->width, max_w);
+                        tex_h = xp_pow2_clamp(ti->height, max_h);
+                        tex = (LPDIRECT3DTEXTURE8)d3d8_texture_new(d3d->dev,
+                                    tex_w, tex_h, 1,
+                                    usage, D3D8_ARGB8888_FORMAT,
+                                    D3DPOOL_MANAGED, 0, 0, 0,
+                                    NULL, NULL, false);
+                     }
+
+                     if (!tex)
+                        return;
+
+                     if (IDirect3DTexture8_LockRect(tex, 0, &d3dlr, NULL, D3DLOCK_NOSYSLOCK) ==
+                           D3D_OK)
+                     {
+                        uint32_t       *dst = (uint32_t*)(d3dlr.pBits);
+                        const uint32_t *src = ti->pixels;
+                        unsigned      pitch = d3dlr.Pitch >> 2;
+
+                        if (tex_w == ti->width && tex_h == ti->height)
+                        {
+                           unsigned i;
+                           for (i = 0; i < ti->height; i++, dst += pitch, src += ti->width)
+                              memcpy(dst, src, ti->width << 2);
+                        }
+                        else
+                           xp_bilinear_resample_u32(dst, pitch, tex_w, tex_h,
+                                 src, ti->width, ti->height);
+
+                        IDirect3DTexture8_UnlockRect(tex, 0);
+                     }
+
+                     *id = (uintptr_t)tex;
+                  }"""),
+              "d3d8_video_texture_load_d3d NPOT/mipmap fix",
+          )
+
+          def replace_first(path_str, old, new, label):
+              p = pathlib.Path(path_str)
+              text = p.read_text(encoding="utf-8", errors="replace")
+              if old not in text:
+                  raise RuntimeError(f"{label}: expected at least 1 match in {p}, found 0")
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"PATCHED {label} ({p})")
+
+          # 2. D3D9 HLSL: include helper, guard D3DSAMP_MIPFILTER against NPOT textures,
+          #    avoid D3DUSAGE_AUTOGENMIPMAP on NPOT / unsupported caps, resample small NPOT
+          #    icons to power-of-two on D3DPTEXTURECAPS_POW2 GPUs, and fall back to non-mipmapped
+          #    and/or POT textures if CreateTexture fails.
+          d3d9h_path = "retroarch/gfx/drivers/d3d9hlsl.c"
+          replace_first(
+              d3d9h_path,
+              "#include <retro_math.h>",
+              '#include <retro_math.h>\n#include "../common/xp_d3d_npot.h"',
+              "d3d9hlsl include xp_d3d_npot.h",
+          )
+          replace_exact(
+              d3d9h_path,
+              "   IDirect3DDevice9_SetSamplerState(dev, 0,\n"
+              "         D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);",
+              textwrap.dedent("""\
+                     {
+                        D3DTEXTUREFILTERTYPE mip_filter = D3DTEXF_NONE;
+                        if (draw->texture)
+                        {
+                           D3DSURFACE_DESC desc;
+                           if (SUCCEEDED(IDirect3DTexture9_GetLevelDesc(
+                                       (LPDIRECT3DTEXTURE9)draw->texture, 0, &desc))
+                                 && xp_is_pow2(desc.Width) && xp_is_pow2(desc.Height))
+                              mip_filter = D3DTEXF_LINEAR;
+                        }
+                        IDirect3DDevice9_SetSamplerState(dev, 0,
+                              D3DSAMP_MIPFILTER, mip_filter);
+                     }"""),
+              "d3d9hlsl gfx_display mipfilter guard",
+          )
+          replace_exact(
+              d3d9h_path,
+              textwrap.dedent("""\
+                  static void d3d9_hlsl_video_texture_load_d3d(
+                        struct d3d9_texture_info *info,
+                        uintptr_t *id)
+                  {
+                     D3DLOCKED_RECT d3dlr;
+                     LPDIRECT3DTEXTURE9 tex   = NULL;
+                     unsigned usage           = 0;
+                     bool want_mipmap         = false;
+                     d3d9_video_t *d3d        = (d3d9_video_t*)info->userdata;
+                     struct texture_image *ti = (struct texture_image*)info->data;
+
+                     if (!ti)
+                        return;
+
+                     if (  (info->type == TEXTURE_FILTER_MIPMAP_LINEAR)
+                        || (info->type == TEXTURE_FILTER_MIPMAP_NEAREST))
+                        want_mipmap        = true;
+
+                  #ifndef _XBOX
+                     if (want_mipmap)
+                        usage |= D3DUSAGE_AUTOGENMIPMAP;
+                  #endif
+                     tex = NULL;
+                     if (!SUCCEEDED(d3d9_tex_create(d3d->dev,
+                                 ti->width, ti->height, 1,
+                                 usage, D3D9_ARGB8888_FORMAT,
+                                 (LPDIRECT3DTEXTURE9*)&tex)))
+                        return;
+
+                     if (FAILED(d3d9_tex_lock(tex, 0, &d3dlr, NULL, D3DLOCK_NOSYSLOCK)))
+                     {
+                        IDirect3DTexture9_Release(tex);
+                        return;
+                     }
+                     {
+                        unsigned i;
+                        uint32_t       *dst = (uint32_t*)(d3dlr.pBits);
+                        const uint32_t *src = ti->pixels;
+                        unsigned      pitch = d3dlr.Pitch >> 2;
+                        for (i = 0; i < ti->height; i++, dst += pitch, src += ti->width)
+                           memcpy(dst, src, ti->width << 2);
+                     }
+                     d3d9_tex_unlock(tex, 0, true);
+
+                     *id = (uintptr_t)tex;
+                  }"""),
+              textwrap.dedent("""\
+                  static void d3d9_hlsl_video_texture_load_d3d(
+                        struct d3d9_texture_info *info,
+                        uintptr_t *id)
+                  {
+                     D3DLOCKED_RECT d3dlr;
+                     D3DCAPS9 caps;
+                     LPDIRECT3DTEXTURE9 tex   = NULL;
+                     unsigned usage           = 0;
+                     unsigned levels          = 1;
+                     unsigned tex_w, tex_h;
+                     unsigned max_w           = 0;
+                     unsigned max_h           = 0;
+                     bool want_mipmap         = false;
+                     bool need_pow2           = false;
+                     bool cond_npot           = false;
+                     bool can_autogen         = false;
+                     bool tex_is_pow2;
+                     d3d9_video_t *d3d        = (d3d9_video_t*)info->userdata;
+                     struct texture_image *ti = (struct texture_image*)info->data;
+
+                     if (!d3d || !d3d->dev || !ti || !ti->pixels || !ti->width || !ti->height)
+                        return;
+
+                     if (  (info->type == TEXTURE_FILTER_MIPMAP_LINEAR)
+                        || (info->type == TEXTURE_FILTER_MIPMAP_NEAREST))
+                        want_mipmap        = true;
+
+                     tex_w = ti->width;
+                     tex_h = ti->height;
+
+                     if (SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(d3d->dev, &caps)))
+                     {
+                        need_pow2   = (caps.TextureCaps & D3DPTEXTURECAPS_POW2) != 0;
+                        cond_npot   = (caps.TextureCaps & D3DPTEXTURECAPS_NONPOW2CONDITIONAL) != 0;
+                        can_autogen = (caps.Caps2 & D3DCAPS2_CANAUTOGENMIPMAP) != 0;
+                        max_w       = caps.MaxTextureWidth;
+                        max_h       = caps.MaxTextureHeight;
+                     }
+
+                     /* Resample NPOT icons (e.g. 96x96 game badge, odd-sized system icons) to
+                      * power-of-two on D3DPTEXTURECAPS_POW2 hardware such as GeForce FX 5200. */
+                     if (need_pow2 && (!xp_is_pow2(tex_w) || !xp_is_pow2(tex_h))
+                           && (!cond_npot || (tex_w <= 1024u && tex_h <= 1024u)))
+                     {
+                        tex_w = xp_pow2_clamp(ti->width, max_w);
+                        tex_h = xp_pow2_clamp(ti->height, max_h);
+                     }
+
+                     tex_is_pow2 = xp_is_pow2(tex_w) && xp_is_pow2(tex_h);
+
+                  #ifndef _XBOX
+                     if (want_mipmap && can_autogen && (tex_is_pow2 || !need_pow2))
+                     {
+                        usage  = D3DUSAGE_AUTOGENMIPMAP;
+                        levels = 0;
+                     }
+                  #endif
+
+                     tex = NULL;
+                     if (FAILED(d3d9_tex_create(d3d->dev,
+                                 tex_w, tex_h, levels,
+                                 usage, D3D9_ARGB8888_FORMAT,
+                                 (LPDIRECT3DTEXTURE9*)&tex))
+                           && usage != 0)
+                     {
+                        usage  = 0;
+                        levels = 1;
+                        d3d9_tex_create(d3d->dev,
+                              tex_w, tex_h, levels,
+                              usage, D3D9_ARGB8888_FORMAT,
+                              (LPDIRECT3DTEXTURE9*)&tex);
+                     }
+
+                     if (!tex && !tex_is_pow2)
+                     {
+                        tex_w = xp_pow2_clamp(ti->width, max_w);
+                        tex_h = xp_pow2_clamp(ti->height, max_h);
+                        d3d9_tex_create(d3d->dev,
+                              tex_w, tex_h, 1,
+                              0, D3D9_ARGB8888_FORMAT,
+                              (LPDIRECT3DTEXTURE9*)&tex);
+                     }
+
+                     if (!tex)
+                        return;
+
+                     if (FAILED(d3d9_tex_lock(tex, 0, &d3dlr, NULL, D3DLOCK_NOSYSLOCK)))
+                     {
+                        IDirect3DTexture9_Release(tex);
+                        return;
+                     }
+                     {
+                        uint32_t       *dst = (uint32_t*)(d3dlr.pBits);
+                        const uint32_t *src = ti->pixels;
+                        unsigned      pitch = d3dlr.Pitch >> 2;
+
+                        if (tex_w == ti->width && tex_h == ti->height)
+                        {
+                           unsigned i;
+                           for (i = 0; i < ti->height; i++, dst += pitch, src += ti->width)
+                              memcpy(dst, src, ti->width << 2);
+                        }
+                        else
+                           xp_bilinear_resample_u32(dst, pitch, tex_w, tex_h,
+                                 src, ti->width, ti->height);
+                     }
+                     d3d9_tex_unlock(tex, 0, true);
+
+                     *id = (uintptr_t)tex;
+                  }"""),
+              "d3d9_hlsl_video_texture_load_d3d NPOT/mipmap fix",
+          )
+
+          # 3. D3D9 Cg: keep parity if ever enabled.
+          d3d9c_path = "retroarch/gfx/drivers/d3d9cg.c"
+          if pathlib.Path(d3d9c_path).exists():
+              replace_exact(
+                  d3d9c_path,
+                  "#include <retro_math.h>",
+                  '#include <retro_math.h>\n#include "../common/xp_d3d_npot.h"',
+                  "d3d9cg include xp_d3d_npot.h",
+              )
+              replace_exact(
+                  d3d9c_path,
+                  "   IDirect3DDevice9_SetSamplerState(dev, 0,\n"
+                  "         D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);",
+                  textwrap.dedent("""\
+                         {
+                            D3DTEXTUREFILTERTYPE mip_filter = D3DTEXF_NONE;
+                            if (draw->texture)
+                            {
+                               D3DSURFACE_DESC desc;
+                               if (SUCCEEDED(IDirect3DTexture9_GetLevelDesc(
+                                           (LPDIRECT3DTEXTURE9)draw->texture, 0, &desc))
+                                     && xp_is_pow2(desc.Width) && xp_is_pow2(desc.Height))
+                                  mip_filter = D3DTEXF_LINEAR;
+                            }
+                            IDirect3DDevice9_SetSamplerState(dev, 0,
+                                  D3DSAMP_MIPFILTER, mip_filter);
+                         }"""),
+                  "d3d9cg gfx_display mipfilter guard",
+              )
+              replace_exact(
+                  d3d9c_path,
+                  textwrap.indent(textwrap.dedent("""\
+                     if (!ti)
+                        return;
+
+                     if (  (info->type == TEXTURE_FILTER_MIPMAP_LINEAR)
+                        || (info->type == TEXTURE_FILTER_MIPMAP_NEAREST))
+                        want_mipmap        = true;
+
+                     {
+                        void *_tbuf = NULL;
+                        if (want_mipmap)
+                           usage |= D3DUSAGE_AUTOGENMIPMAP;
+                        if (SUCCEEDED(d3d9_tex_create(d3d->dev,
+                                    ti->width, ti->height, 1,
+                                    usage, D3DFMT_A8R8G8B8,
+                                    (LPDIRECT3DTEXTURE9*)&_tbuf)))
+                           tex = (LPDIRECT3DTEXTURE9)_tbuf;
+                     }
+
+                     if (!tex)
+                        return;
+
+                     if (SUCCEEDED(d3d9_tex_lock(tex, 0, &d3dlr, NULL, D3DLOCK_NOSYSLOCK)))
+                     {
+                        unsigned i;
+                        uint32_t       *dst = (uint32_t*)(d3dlr.pBits);
+                        const uint32_t *src = ti->pixels;
+                        unsigned      pitch = d3dlr.Pitch >> 2;
+                        for (i = 0; i < ti->height; i++, dst += pitch, src += ti->width)
+                           memcpy(dst, src, ti->width << 2);
+                        d3d9_tex_unlock(tex, 0, true);
+                     }"""), "   "),
+                  textwrap.indent(textwrap.dedent("""\
+                     if (!d3d || !d3d->dev || !ti || !ti->pixels || !ti->width || !ti->height)
+                        return;
+
+                     if (  (info->type == TEXTURE_FILTER_MIPMAP_LINEAR)
+                        || (info->type == TEXTURE_FILTER_MIPMAP_NEAREST))
+                        want_mipmap        = true;
+
+                     {
+                        D3DCAPS9 caps;
+                        unsigned levels    = 1;
+                        unsigned tex_w     = ti->width;
+                        unsigned tex_h     = ti->height;
+                        unsigned max_w     = 0;
+                        unsigned max_h     = 0;
+                        bool need_pow2     = false;
+                        bool cond_npot     = false;
+                        bool can_autogen   = false;
+                        bool tex_is_pow2;
+                        void *_tbuf        = NULL;
+
+                        if (SUCCEEDED(IDirect3DDevice9_GetDeviceCaps(d3d->dev, &caps)))
+                        {
+                           need_pow2   = (caps.TextureCaps & D3DPTEXTURECAPS_POW2) != 0;
+                           cond_npot   = (caps.TextureCaps & D3DPTEXTURECAPS_NONPOW2CONDITIONAL) != 0;
+                           can_autogen = (caps.Caps2 & D3DCAPS2_CANAUTOGENMIPMAP) != 0;
+                           max_w       = caps.MaxTextureWidth;
+                           max_h       = caps.MaxTextureHeight;
+                        }
+
+                        if (need_pow2 && (!xp_is_pow2(tex_w) || !xp_is_pow2(tex_h))
+                              && (!cond_npot || (tex_w <= 1024u && tex_h <= 1024u)))
+                        {
+                           tex_w = xp_pow2_clamp(ti->width, max_w);
+                           tex_h = xp_pow2_clamp(ti->height, max_h);
+                        }
+
+                        tex_is_pow2 = xp_is_pow2(tex_w) && xp_is_pow2(tex_h);
+
+                        if (want_mipmap && can_autogen && (tex_is_pow2 || !need_pow2))
+                        {
+                           usage  = D3DUSAGE_AUTOGENMIPMAP;
+                           levels = 0;
+                        }
+
+                        if (FAILED(d3d9_tex_create(d3d->dev,
+                                    tex_w, tex_h, levels,
+                                    usage, D3DFMT_A8R8G8B8,
+                                    (LPDIRECT3DTEXTURE9*)&_tbuf))
+                              && usage != 0)
+                        {
+                           usage  = 0;
+                           levels = 1;
+                           d3d9_tex_create(d3d->dev,
+                                 tex_w, tex_h, levels,
+                                 usage, D3DFMT_A8R8G8B8,
+                                 (LPDIRECT3DTEXTURE9*)&_tbuf);
+                        }
+
+                        if (!_tbuf && !tex_is_pow2)
+                        {
+                           tex_w = xp_pow2_clamp(ti->width, max_w);
+                           tex_h = xp_pow2_clamp(ti->height, max_h);
+                           d3d9_tex_create(d3d->dev,
+                                 tex_w, tex_h, 1,
+                                 0, D3DFMT_A8R8G8B8,
+                                 (LPDIRECT3DTEXTURE9*)&_tbuf);
+                        }
+
+                        tex = (LPDIRECT3DTEXTURE9)_tbuf;
+                        if (!tex)
+                           return;
+
+                        if (SUCCEEDED(d3d9_tex_lock(tex, 0, &d3dlr, NULL, D3DLOCK_NOSYSLOCK)))
+                        {
+                           uint32_t       *dst = (uint32_t*)(d3dlr.pBits);
+                           const uint32_t *src = ti->pixels;
+                           unsigned      pitch = d3dlr.Pitch >> 2;
+
+                           if (tex_w == ti->width && tex_h == ti->height)
+                           {
+                              unsigned i;
+                              for (i = 0; i < ti->height; i++, dst += pitch, src += ti->width)
+                                 memcpy(dst, src, ti->width << 2);
+                           }
+                           else
+                              xp_bilinear_resample_u32(dst, pitch, tex_w, tex_h,
+                                    src, ti->width, ti->height);
+                           d3d9_tex_unlock(tex, 0, true);
+                        }
+                     }"""), "   "),
+                  "d3d9_cg_video_texture_load_d3d NPOT/mipmap fix",
+              )
+
+          # 4. Load-content animation widget: drawn 1:1 at state->icon_size, so request
+          #    TEXTURE_FILTER_LINEAR instead of forcing mipmap generation on P4/FX 5200.
+          replace_exact(
+              "retroarch/gfx/widgets/gfx_widget_load_content_animation.c",
+              "      state->icon_texture = gfx_surface_new_still(\n"
+              "            gfx_display_texture_filter());",
+              "      state->icon_texture = gfx_surface_new_still(\n"
+              "            TEXTURE_FILTER_LINEAR);",
+              "load_content_animation linear filter",
+          )
+          PY
+
+
       - name: Compilar retroarch.exe
         run: |
           cd retroarch
@@ -264,7 +884,11 @@ jobs:
           test -f retroarch/obj-w32/tasks/task_audio_mixer.o
           test -f retroarch/obj-w32/libretro-common/audio/audio_mixer.o
           test -f retroarch/obj-w32/libretro-common/formats/vorbis/rvorbis.o
-          echo "GL/GLSL, GL1, D3D8, WaveOut, widgets Cheevos e descodificador OGG foram compilados."
+          test -f retroarch/gfx/common/xp_d3d_npot.h
+          grep -q 'xp_d3d_npot.h' retroarch/gfx/drivers/d3d8.c
+          grep -q 'xp_d3d_npot.h' retroarch/gfx/drivers/d3d9hlsl.c
+          grep -q 'D3DTSS_MIPFILTER' retroarch/gfx/drivers/d3d8.c
+          echo "GL/GLSL, GL1, D3D8, WaveOut, widgets Cheevos, descodificador OGG e fix NPOT/mipmaps D3D8/D3D9 foram compilados."
 
       - name: Auditar compatibilidade Windows XP (PE 5.01, DLLs, *_s e Cheevos/TLS)
         run: |
