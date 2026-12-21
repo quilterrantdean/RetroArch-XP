@@ -202,8 +202,8 @@ jobs:
           cat <<'EOF' >> retroarch/Makefile.win
 
           # --- Ajustes Windows XP SP3 (5.01) + Pentium 4 HT Prescott ---
-          CFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
-          CXXFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
+          CFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300 -DHAVE_FILTERS_BUILTIN -DSSL_SOCKET_IO_TIMEOUT_MS=15000
+          CXXFLAGS += -Itools/mingw_audit_stubs -Ideps/rcheevos/include -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -ffunction-sections -fdata-sections -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300 -DHAVE_FILTERS_BUILTIN -DSSL_SOCKET_IO_TIMEOUT_MS=15000
           $(OBJDIR)/deps/rcheevos/%.o: CFLAGS += -include xp_rcheevos_shims.h
           $(TARGET): $(OBJDIR)/gfx/common/d3dcompiler_common.o $(OBJDIR)/xp_clock_gettime.o
           RARCH_OBJ += $(OBJDIR)/gfx/common/d3dcompiler_common.o $(OBJDIR)/xp_clock_gettime.o
@@ -831,6 +831,388 @@ jobs:
           PY
 
 
+      - name: Ativar filtros de video (.filt) embutidos (33 filtros)
+        run: |
+          python3 - <<'PY'
+          import pathlib, textwrap
+
+          def replace_exact(path_str, old, new, label):
+              p = pathlib.Path(path_str)
+              text = p.read_text(encoding="utf-8", errors="replace")
+              count = text.count(old)
+              if count != 1:
+                  raise RuntimeError(f"{label}: expected 1 match in {p}, found {count}")
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"PATCHED {label} ({p})")
+
+          # 1. Include grid4x.o in static video filters so all 33 .filt presets are built in.
+          replace_exact(
+              "retroarch/Makefile.common",
+              "          gfx/video_filters/grid3x.o \\\n",
+              "          gfx/video_filters/grid3x.o \\\n"
+              "          gfx/video_filters/grid4x.o \\\n",
+              "Makefile.common add grid4x.o",
+          )
+
+          # 2. Register the 6 newer built-in video filter implementations (grid4x, dedither,
+          #    pixel_art_aa, crop_borders, ntsc, ntsc_crt) in soft_plugs_builtin[].
+          vf_path = "retroarch/gfx/video_filter.c"
+          replace_exact(
+              vf_path,
+              "extern const struct softfilter_implementation *grid3x_get_implementation(softfilter_simd_mask_t simd);\n",
+              "extern const struct softfilter_implementation *grid3x_get_implementation(softfilter_simd_mask_t simd);\n"
+              "extern const struct softfilter_implementation *grid4x_get_implementation(softfilter_simd_mask_t simd);\n",
+              "video_filter.c declare grid4x",
+          )
+          replace_exact(
+              vf_path,
+              "extern const struct softfilter_implementation *upscale_mix_240x160_320x240_get_implementation(softfilter_simd_mask_t simd);\n",
+              "extern const struct softfilter_implementation *upscale_mix_240x160_320x240_get_implementation(softfilter_simd_mask_t simd);\n"
+              "extern const struct softfilter_implementation *dedither_get_implementation(softfilter_simd_mask_t simd);\n"
+              "extern const struct softfilter_implementation *paa_get_implementation(softfilter_simd_mask_t simd);\n"
+              "extern const struct softfilter_implementation *crop_borders_get_implementation(softfilter_simd_mask_t simd);\n"
+              "extern const struct softfilter_implementation *ntsc_get_implementation(softfilter_simd_mask_t simd);\n"
+              "extern const struct softfilter_implementation *ntsc_crt_get_implementation(softfilter_simd_mask_t simd);\n",
+              "video_filter.c declare newer filters",
+          )
+          replace_exact(
+              vf_path,
+              "   grid3x_get_implementation,\n",
+              "   grid3x_get_implementation,\n"
+              "   grid4x_get_implementation,\n",
+              "video_filter.c register grid4x",
+          )
+          replace_exact(
+              vf_path,
+              "   upscale_mix_240x160_320x240_get_implementation,\n",
+              "   upscale_mix_240x160_320x240_get_implementation,\n"
+              "   dedither_get_implementation,\n"
+              "   paa_get_implementation,\n"
+              "   crop_borders_get_implementation,\n"
+              "   ntsc_get_implementation,\n"
+              "   ntsc_crt_get_implementation,\n",
+              "video_filter.c register newer filters",
+          )
+
+          # 3. Skip external DLL directory scan when built-in filters are compiled in,
+          #    avoiding unnecessary errors if the filter folder lacks DLL plugins.
+          replace_exact(
+              vf_path,
+              textwrap.dedent("""\
+                  #ifdef HAVE_DYLIB
+                     char basedir[DIR_MAX_LENGTH];
+                     char ext_name[16];
+                  #endif"""),
+              textwrap.dedent("""\
+                  #if defined(HAVE_DYLIB) && !defined(HAVE_FILTERS_BUILTIN)
+                     char basedir[DIR_MAX_LENGTH];
+                     char ext_name[16];
+                  #endif"""),
+              "video_filter.c guard dylib locals",
+          )
+          replace_exact(
+              vf_path,
+              textwrap.dedent("""\
+                  #if defined(HAVE_DYLIB)
+                     fill_pathname_basedir(basedir, filter_config, sizeof(basedir));
+
+                     if (!frontend_driver_get_core_extension(ext_name, sizeof(ext_name)))
+                           goto error;
+
+                     if (!(plugs = dir_list_new(basedir, ext_name, false, false, false, false)))
+                     {
+                        RARCH_ERR("[SoftFilter] Could not build up string list...\\n");
+                        goto error;
+                     }
+                  #endif"""),
+              textwrap.dedent("""\
+                  #if defined(HAVE_DYLIB) && !defined(HAVE_FILTERS_BUILTIN)
+                     fill_pathname_basedir(basedir, filter_config, sizeof(basedir));
+
+                     if (!frontend_driver_get_core_extension(ext_name, sizeof(ext_name)))
+                           goto error;
+
+                     if (!(plugs = dir_list_new(basedir, ext_name, false, false, false, false)))
+                     {
+                        RARCH_ERR("[SoftFilter] Could not build up string list...\\n");
+                        goto error;
+                     }
+                  #endif"""),
+              "video_filter.c guard dylib dir scan",
+          )
+          PY
+
+      - name: Corrigir bloqueios RetroAchievements/RetroSSL e DNS no Windows XP
+        run: |
+          python3 - <<'PY'
+          import pathlib, textwrap
+
+          def replace_exact(path_str, old, new, label):
+              p = pathlib.Path(path_str)
+              text = p.read_text(encoding="utf-8", errors="replace")
+              count = text.count(old)
+              if count != 1:
+                  raise RuntimeError(f"{label}: expected 1 match in {p}, found {count}")
+              p.write_text(text.replace(old, new, 1), encoding="utf-8")
+              print(f"PATCHED {label} ({p})")
+
+          http_path = "retroarch/libretro-common/net/net_http.c"
+          ssl_path = "retroarch/libretro-common/net/net_socket_ssl_retro.c"
+
+          # 1. Fail stalled transfers after 20s of zero progress (still safe for active downloads).
+          replace_exact(
+              http_path,
+              "#define NET_HTTP_STALL_TIMEOUT      ((retro_time_t)60 * 1000000)",
+              "#define NET_HTTP_STALL_TIMEOUT      ((retro_time_t)20 * 1000000)",
+              "net_http.c reduce stall timeout to 20s",
+          )
+
+          # 2. Avoid stalled IPv6 (AAAA) DNS lookups on Windows XP (no IPv6 stack by default).
+          replace_exact(
+              http_path,
+              "#if defined(HAVE_SOCKET_LEGACY) || defined(WIIU)\n"
+              "   int family                    = AF_INET;\n",
+              "#if defined(HAVE_SOCKET_LEGACY) || defined(WIIU) || (defined(_WIN32) && defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600)\n"
+              "   int family                    = AF_INET;\n",
+              "net_http.c prefer AF_INET on Windows XP",
+          )
+
+          # 3. Re-enable the 5s TCP connect timeout for retroachievements.org when built with RetroSSL.
+          #    The old Windows workaround only applied to mbedTLS (RetroArch issue #14742).
+          replace_exact(
+              http_path,
+              "#ifdef _WIN32\n"
+              "         if (!strcmp(state->request.domain, \"retroachievements.org\"))\n"
+              "            timeout = false;\n"
+              "#endif",
+              "#if defined(_WIN32) && !defined(HAVE_RETROSSL)\n"
+              "         if (!strcmp(state->request.domain, \"retroachievements.org\"))\n"
+              "            timeout = false;\n"
+              "#endif",
+              "net_http.c enable connect timeout for retroachievements.org with RetroSSL",
+          )
+
+          # 4. Detach still-blocked DNS resolver threads during net_http_deinit() instead of
+          #    hanging indefinitely in sthread_join() when closing RetroArch / CMD window.
+          replace_exact(
+              http_path,
+              textwrap.dedent("""\
+                  #ifdef HAVE_THREADS
+                     sthread_t *thread;
+                  #endif"""),
+              textwrap.dedent("""\
+                  #ifdef HAVE_THREADS
+                     /* 0 = running, 1 = finished (owner joins), 2 = detached by deinit (resolver frees). */
+                     retro_atomic_int_t resolve_state;
+                     sthread_t *thread;
+                  #endif"""),
+              "net_http.c add resolve_state to dns_cache_entry",
+          )
+          replace_exact(
+              http_path,
+              textwrap.dedent("""\
+                  #ifdef HAVE_THREADS
+                     entry->thread = NULL;
+                  #endif"""),
+              textwrap.dedent("""\
+                  #ifdef HAVE_THREADS
+                     retro_atomic_int_init(&entry->resolve_state, addr != NULL ? 1 : 0);
+                     entry->thread = NULL;
+                  #endif"""),
+              "net_http.c init resolve_state",
+          )
+          replace_exact(
+              http_path,
+              textwrap.dedent("""\
+                  static void net_http_resolve(void *data)
+                  {
+                     struct dns_cache_entry *entry = (struct dns_cache_entry*)data;
+                     entry->addr = net_http_resolve_addr(entry->domain, entry->port);
+                     /* The entry is the owner's from here on: not one more access. */
+                     retro_atomic_store_release_int(&entry->valid, 1);
+                  #ifdef HAVE_THREADS
+                     if (dns_cache_ec_ready)
+                        retro_eventcount_notify(&dns_cache_ec);
+                  #endif
+                  }"""),
+              textwrap.dedent("""\
+                  static void net_http_resolve(void *data)
+                  {
+                     struct dns_cache_entry *entry = (struct dns_cache_entry*)data;
+                     struct addrinfo *addr = net_http_resolve_addr(entry->domain, entry->port);
+                  #ifdef HAVE_THREADS
+                     entry->addr = addr;
+                     if (!retro_atomic_cas_int(&entry->resolve_state, 0, 1))
+                     {
+                        /* net_http_deinit() detached this resolver while getaddrinfo() was blocked. */
+                        if (entry->addr)
+                           freeaddrinfo_retro(entry->addr);
+                        free(entry->domain);
+                        free(entry);
+                        return;
+                     }
+                     /* State is now 1 (finished): owner will join before freeing entry or dns_cache_ec. */
+                     retro_atomic_store_release_int(&entry->valid, 1);
+                     if (dns_cache_ec_ready)
+                        retro_eventcount_notify(&dns_cache_ec);
+                  #else
+                     entry->addr = addr;
+                     retro_atomic_store_release_int(&entry->valid, 1);
+                  #endif
+                  }"""),
+              "net_http.c coordinate resolver lifetime with atomic CAS",
+          )
+          replace_exact(
+              http_path,
+              textwrap.dedent("""\
+                  void net_http_deinit(void)
+                  {
+                     struct conn_pool_entry *conns   = conn_pool;
+                     struct dns_cache_entry *entries = dns_cache;
+
+                     conn_pool = NULL;
+                     dns_cache = NULL;
+
+                     while (conns)
+                     {
+                        struct conn_pool_entry *next = conns->next;
+                        net_http_conn_pool_free(conns);
+                        conns = next;
+                     }
+
+                     while (entries)
+                     {
+                        struct dns_cache_entry *next = entries->next;
+                  #ifdef HAVE_THREADS
+                        if (entries->thread)
+                           sthread_join(entries->thread);
+                  #endif
+                        if (entries->addr)
+                           freeaddrinfo_retro(entries->addr);
+                        free(entries->domain);
+                        free(entries);
+                        entries = next;
+                     }
+
+                  #ifdef HAVE_THREADS
+                     /* Every resolver has been joined, so none can notify any more. */
+                     if (dns_cache_ec_ready)
+                     {
+                        retro_eventcount_free(&dns_cache_ec);
+                        dns_cache_ec_ready = false;
+                     }
+                  #endif
+                  }"""),
+              textwrap.dedent("""\
+                  void net_http_deinit(void)
+                  {
+                     struct conn_pool_entry *conns   = conn_pool;
+                     struct dns_cache_entry *entries = dns_cache;
+                  #ifdef HAVE_THREADS
+                     bool has_detached = false;
+                  #endif
+
+                     conn_pool = NULL;
+                     dns_cache = NULL;
+
+                     while (conns)
+                     {
+                        struct conn_pool_entry *next = conns->next;
+                        net_http_conn_pool_free(conns);
+                        conns = next;
+                     }
+
+                     while (entries)
+                     {
+                        struct dns_cache_entry *next = entries->next;
+                  #ifdef HAVE_THREADS
+                        if (entries->thread)
+                        {
+                           if (retro_atomic_cas_int(&entries->resolve_state, 0, 2))
+                           {
+                              /* Resolver is still blocked in getaddrinfo(); detach so exit completes. */
+                              sthread_detach(entries->thread);
+                              entries->thread = NULL;
+                              has_detached = true;
+                              entries = next;
+                              continue;
+                           }
+                           sthread_join(entries->thread);
+                        }
+                  #endif
+                        if (entries->addr)
+                           freeaddrinfo_retro(entries->addr);
+                        free(entries->domain);
+                        free(entries);
+                        entries = next;
+                     }
+
+                  #ifdef HAVE_THREADS
+                     /* Free the eventcount only when every resolver has been joined. */
+                     if (!has_detached && dns_cache_ec_ready)
+                     {
+                        retro_eventcount_free(&dns_cache_ec);
+                        dns_cache_ec_ready = false;
+                     }
+                  #endif
+                  }"""),
+              "net_http.c detach blocked DNS threads on deinit",
+          )
+
+          # 5. Bound blocking sends/recvs inside RetroSSL sockets (SO_SNDTIMEO/SO_RCVTIMEO
+          #    plus timeout-bounded send loops) so a stalled peer can never hang indefinitely.
+          replace_exact(
+              ssl_path,
+              textwrap.dedent("""\
+                  #ifdef TCP_NODELAY
+                     {
+                        int one = 1;
+                        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+                     }
+                  #endif"""),
+              textwrap.dedent("""\
+                  #ifdef TCP_NODELAY
+                     {
+                        int one = 1;
+                        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+                     }
+                  #endif
+                  #if defined(SO_SNDTIMEO) && defined(SO_RCVTIMEO)
+                     {
+                  #ifdef _WIN32
+                        DWORD io_timeout = (DWORD)SSL_SOCKET_IO_TIMEOUT_MS;
+                  #else
+                        struct timeval io_timeout;
+                        io_timeout.tv_sec  = SSL_SOCKET_IO_TIMEOUT_MS / 1000;
+                        io_timeout.tv_usec = (SSL_SOCKET_IO_TIMEOUT_MS % 1000) * 1000;
+                  #endif
+                        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&io_timeout, sizeof(io_timeout));
+                        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&io_timeout, sizeof(io_timeout));
+                     }
+                  #endif"""),
+              "net_socket_ssl_retro.c set SO_SNDTIMEO and SO_RCVTIMEO",
+          )
+          for old_line, new_line, label in [
+              (
+                  "      ok = socket_send_all_blocking(s->fd, s->cork, s->cork_len, true);",
+                  "      ok = socket_send_all_blocking_with_timeout(s->fd, s->cork, s->cork_len, SSL_SOCKET_IO_TIMEOUT_MS, true);",
+                  "net_socket_ssl_retro.c bounded cork send",
+              ),
+              (
+                  "   ok = socket_send_all_blocking(s->fd, rec, rec_len, true);",
+                  "   ok = socket_send_all_blocking_with_timeout(s->fd, rec, rec_len, SSL_SOCKET_IO_TIMEOUT_MS, true);",
+                  "net_socket_ssl_retro.c bounded record send",
+              ),
+          ]:
+              p = pathlib.Path(ssl_path)
+              text = p.read_text(encoding="utf-8", errors="replace")
+              count = text.count(old_line)
+              if count < 1:
+                  raise RuntimeError(f"{label}: expected >= 1 match in {p}, found 0")
+              p.write_text(text.replace(old_line, new_line), encoding="utf-8")
+              print(f"PATCHED {label} ({count} occurrences in {p})")
+          PY
+
       - name: Compilar retroarch.exe
         run: |
           cd retroarch
@@ -867,6 +1249,7 @@ jobs:
             HAVE_NETWORKING=1 \
             HAVE_IFINFO=1 \
             HAVE_NETPLAYDISCOVERY=1 \
+            HAVE_STATIC_VIDEO_FILTERS=1 \
             HAVE_7ZIP=1 \
             HAVE_ONLINE_UPDATER=0 \
             HAVE_LUA=0
@@ -884,11 +1267,25 @@ jobs:
           test -f retroarch/obj-w32/tasks/task_audio_mixer.o
           test -f retroarch/obj-w32/libretro-common/audio/audio_mixer.o
           test -f retroarch/obj-w32/libretro-common/formats/vorbis/rvorbis.o
+          test -f retroarch/obj-w32/gfx/video_filter.o
+          test -f retroarch/obj-w32/gfx/video_filters/scanline2x.o
+          test -f retroarch/obj-w32/gfx/video_filters/2xbr.o
+          test -f retroarch/obj-w32/gfx/video_filters/grid4x.o
+          test -f retroarch/obj-w32/gfx/video_filters/dedither.o
+          test -f retroarch/obj-w32/gfx/video_filters/pixel_art_aa.o
+          test -f retroarch/obj-w32/gfx/video_filters/crop_borders.o
+          test -f retroarch/obj-w32/gfx/video_filters/ntsc.o
+          test -f retroarch/obj-w32/gfx/video_filters/ntsc_crt.o
           test -f retroarch/gfx/common/xp_d3d_npot.h
           grep -q 'xp_d3d_npot.h' retroarch/gfx/drivers/d3d8.c
           grep -q 'xp_d3d_npot.h' retroarch/gfx/drivers/d3d9hlsl.c
           grep -q 'D3DTSS_MIPFILTER' retroarch/gfx/drivers/d3d8.c
-          echo "GL/GLSL, GL1, D3D8, WaveOut, widgets Cheevos, descodificador OGG e fix NPOT/mipmaps D3D8/D3D9 foram compilados."
+          grep -q 'ntsc_crt_get_implementation' retroarch/gfx/video_filter.c
+          grep -q 'HAVE_FILTERS_BUILTIN' retroarch/Makefile.win
+          grep -q 'resolve_state' retroarch/libretro-common/net/net_http.c
+          grep -q 'sthread_detach' retroarch/libretro-common/net/net_http.c
+          grep -q 'SO_SNDTIMEO' retroarch/libretro-common/net/net_socket_ssl_retro.c
+          echo "GL/GLSL, GL1, D3D8, WaveOut, widgets Cheevos, descodificador OGG, fix NPOT/mipmaps D3D8/D3D9, 33 filtros .filt embutidos e timeouts RetroSSL/DNS foram compilados."
 
       - name: Auditar compatibilidade Windows XP (PE 5.01, DLLs, *_s e Cheevos/TLS)
         run: |
@@ -911,6 +1308,8 @@ jobs:
             test -f retroarch/obj-w32/gfx/gfx_widgets.o && echo "GFX widgets OBJ: SIM" || echo "GFX widgets OBJ: NAO"
             test -f retroarch/obj-w32/libretro-common/formats/vorbis/rvorbis.o && echo "OGG/Vorbis decoder OBJ: SIM" || echo "OGG/Vorbis decoder OBJ: NAO"
             test -f retroarch/obj-w32/libretro-common/net/net_socket_ssl_retro.o && echo "RETROSSL OBJ: SIM" || echo "RETROSSL OBJ: NAO"
+            test -f retroarch/obj-w32/gfx/video_filters/ntsc_crt.o && echo "SoftFilters embutidos (33): SIM" || echo "SoftFilters embutidos (33): NAO"
+            grep -q 'sthread_detach' retroarch/libretro-common/net/net_http.c && echo "DNS detach no exit: SIM" || echo "DNS detach no exit: NAO"
             echo ""
             echo "=== Funcoes *_s importadas no .exe ==="
             echo "${BAD_S:-NENHUMA}"
@@ -918,11 +1317,15 @@ jobs:
           test -z "$BAD_S"
           grep -a -q 'dorequest.php' out/retroarch.exe
           grep -a -q 'cheevos_unlock_sound_enable' out/retroarch.exe
+          grep -a -q 'ntsc_crt' out/retroarch.exe
           test -f retroarch/obj-w32/gfx/widgets/gfx_widget_achievement_popup.o
           test -f retroarch/obj-w32/gfx/widgets/gfx_widget_progress_message.o
           test -f retroarch/obj-w32/libretro-common/audio/audio_mixer.o
           test -f retroarch/obj-w32/libretro-common/formats/vorbis/rvorbis.o
           test -f retroarch/obj-w32/libretro-common/net/net_socket_ssl_retro.o
+          test -f retroarch/obj-w32/gfx/video_filters/scanline2x.o
+          test -f retroarch/obj-w32/gfx/video_filters/grid4x.o
+          test -f retroarch/obj-w32/gfx/video_filters/ntsc_crt.o
 
       - name: Publicar artefacto (retroarch.exe + xp-audit.txt)
         if: always()
