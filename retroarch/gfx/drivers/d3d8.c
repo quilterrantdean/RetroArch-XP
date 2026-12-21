@@ -39,6 +39,7 @@
 #include <file/file_path.h>
 #include <string/stdstring.h>
 #include <retro_math.h>
+#include "../common/xp_d3d_npot.h"
 #include <encodings/utf.h>
 #include <gfx/math/matrix_4x4.h>
 
@@ -1115,6 +1116,8 @@ static void gfx_display_d3d8_draw(gfx_display_ctx_draw_t *draw,
             (D3DTEXTURESTAGESTATETYPE)D3DTSS_MINFILTER, D3DTEXF_LINEAR);
       IDirect3DDevice8_SetTextureStageState(dev, 0,
             (D3DTEXTURESTAGESTATETYPE)D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
+      IDirect3DDevice8_SetTextureStageState(dev, 0,
+            (D3DTEXTURESTAGESTATETYPE)D3DTSS_MIPFILTER, D3DTEXF_NONE);
    }
    else
    {
@@ -4138,14 +4141,54 @@ static void d3d8_video_texture_load_d3d(
       uintptr_t *id)
 {
    D3DLOCKED_RECT d3dlr;
+   D3DCAPS8 caps;
    unsigned usage            = 0;
+   unsigned tex_w, tex_h;
+   unsigned max_w            = 0;
+   unsigned max_h            = 0;
+   bool is_pow2;
+   bool need_pow2            = false;
+   bool cond_npot            = false;
    d3d8_video_t *d3d         = (d3d8_video_t*)info->userdata;
    struct texture_image *ti  = (struct texture_image*)info->data;
-   LPDIRECT3DTEXTURE8 tex    = (LPDIRECT3DTEXTURE8)d3d8_texture_new(d3d->dev,
-               ti->width, ti->height, 0,
-               usage, D3D8_ARGB8888_FORMAT,
-               D3DPOOL_MANAGED, 0, 0, 0,
-               NULL, NULL, false);
+   LPDIRECT3DTEXTURE8 tex    = NULL;
+
+   if (!d3d || !d3d->dev || !ti || !ti->pixels || !ti->width || !ti->height)
+      return;
+
+   tex_w   = ti->width;
+   tex_h   = ti->height;
+   is_pow2 = xp_is_pow2(tex_w) && xp_is_pow2(tex_h);
+
+   if (SUCCEEDED(IDirect3DDevice8_GetDeviceCaps(d3d->dev, &caps)))
+   {
+      need_pow2 = (caps.TextureCaps & D3DPTEXTURECAPS_POW2) != 0;
+      cond_npot = (caps.TextureCaps & D3DPTEXTURECAPS_NONPOW2CONDITIONAL) != 0;
+      max_w     = caps.MaxTextureWidth;
+      max_h     = caps.MaxTextureHeight;
+   }
+
+   /* Use miplevels=1 (only level 0 is uploaded). Full mip chains (0) fail
+    * CreateTexture on NPOT dimensions under D3DPTEXTURECAPS_POW2 GPUs (e.g. FX 5200). */
+   if (is_pow2 || !need_pow2 || cond_npot)
+   {
+      tex = (LPDIRECT3DTEXTURE8)d3d8_texture_new(d3d->dev,
+                  tex_w, tex_h, 1,
+                  usage, D3D8_ARGB8888_FORMAT,
+                  D3DPOOL_MANAGED, 0, 0, 0,
+                  NULL, NULL, false);
+   }
+
+   if (!tex && !is_pow2)
+   {
+      tex_w = xp_pow2_clamp(ti->width, max_w);
+      tex_h = xp_pow2_clamp(ti->height, max_h);
+      tex = (LPDIRECT3DTEXTURE8)d3d8_texture_new(d3d->dev,
+                  tex_w, tex_h, 1,
+                  usage, D3D8_ARGB8888_FORMAT,
+                  D3DPOOL_MANAGED, 0, 0, 0,
+                  NULL, NULL, false);
+   }
 
    if (!tex)
       return;
@@ -4153,13 +4196,20 @@ static void d3d8_video_texture_load_d3d(
    if (IDirect3DTexture8_LockRect(tex, 0, &d3dlr, NULL, D3DLOCK_NOSYSLOCK) ==
          D3D_OK)
    {
-      unsigned i;
       uint32_t       *dst = (uint32_t*)(d3dlr.pBits);
       const uint32_t *src = ti->pixels;
       unsigned      pitch = d3dlr.Pitch >> 2;
 
-      for (i = 0; i < ti->height; i++, dst += pitch, src += ti->width)
-         memcpy(dst, src, ti->width << 2);
+      if (tex_w == ti->width && tex_h == ti->height)
+      {
+         unsigned i;
+         for (i = 0; i < ti->height; i++, dst += pitch, src += ti->width)
+            memcpy(dst, src, ti->width << 2);
+      }
+      else
+         xp_bilinear_resample_u32(dst, pitch, tex_w, tex_h,
+               src, ti->width, ti->height);
+
       IDirect3DTexture8_UnlockRect(tex, 0);
    }
 

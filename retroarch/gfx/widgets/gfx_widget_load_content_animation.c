@@ -227,7 +227,7 @@ static void gfx_widget_load_content_animation_load_icon(void)
       struct texture_image img = {0};
       bool ready = false;
       state->icon_texture = gfx_surface_new_still(
-            gfx_display_texture_filter());
+            TEXTURE_FILTER_LINEAR);
       if (!state->icon_texture)
          return;
       img.supports_rgba = gfx_surface_wants_rgba();
