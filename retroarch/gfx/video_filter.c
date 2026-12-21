@@ -385,6 +385,7 @@ extern const struct softfilter_implementation *normal4x_get_implementation(softf
 extern const struct softfilter_implementation *scanline2x_get_implementation(softfilter_simd_mask_t simd);
 extern const struct softfilter_implementation *grid2x_get_implementation(softfilter_simd_mask_t simd);
 extern const struct softfilter_implementation *grid3x_get_implementation(softfilter_simd_mask_t simd);
+extern const struct softfilter_implementation *grid4x_get_implementation(softfilter_simd_mask_t simd);
 extern const struct softfilter_implementation *gameboy3x_get_implementation(softfilter_simd_mask_t simd);
 extern const struct softfilter_implementation *gameboy4x_get_implementation(softfilter_simd_mask_t simd);
 extern const struct softfilter_implementation *dot_matrix_3x_get_implementation(softfilter_simd_mask_t simd);
@@ -395,6 +396,11 @@ extern const struct softfilter_implementation *upscale_256x_320x240_get_implemen
 extern const struct softfilter_implementation *picoscale_256x_320x240_get_implementation(softfilter_simd_mask_t simd);
 extern const struct softfilter_implementation *upscale_240x160_320x240_get_implementation(softfilter_simd_mask_t simd);
 extern const struct softfilter_implementation *upscale_mix_240x160_320x240_get_implementation(softfilter_simd_mask_t simd);
+extern const struct softfilter_implementation *dedither_get_implementation(softfilter_simd_mask_t simd);
+extern const struct softfilter_implementation *paa_get_implementation(softfilter_simd_mask_t simd);
+extern const struct softfilter_implementation *crop_borders_get_implementation(softfilter_simd_mask_t simd);
+extern const struct softfilter_implementation *ntsc_get_implementation(softfilter_simd_mask_t simd);
+extern const struct softfilter_implementation *ntsc_crt_get_implementation(softfilter_simd_mask_t simd);
 
 static const softfilter_get_implementation_t soft_plugs_builtin[] = {
    blargg_ntsc_snes_get_implementation,
@@ -414,6 +420,7 @@ static const softfilter_get_implementation_t soft_plugs_builtin[] = {
    scanline2x_get_implementation,
    grid2x_get_implementation,
    grid3x_get_implementation,
+   grid4x_get_implementation,
    gameboy3x_get_implementation,
    gameboy4x_get_implementation,
    dot_matrix_3x_get_implementation,
@@ -424,6 +431,11 @@ static const softfilter_get_implementation_t soft_plugs_builtin[] = {
    picoscale_256x_320x240_get_implementation,
    upscale_240x160_320x240_get_implementation,
    upscale_mix_240x160_320x240_get_implementation,
+   dedither_get_implementation,
+   paa_get_implementation,
+   crop_borders_get_implementation,
+   ntsc_get_implementation,
+   ntsc_crt_get_implementation,
 };
 
 static bool append_softfilter_plugs(rarch_softfilter_t *filt,
