@@ -1,0 +1,89 @@
+name: CI Linux state_manager + runahead tests
+
+# The rewind codec and ring, the run-ahead core-copy protocol and the
+# instance slots, driven directly by harnesses that include or
+# extract the shipping code: samples/state_rewind, samples/runahead and
+# samples/runloop/core_instance. Plain, then under ASan and UBSan with
+# halt_on_error.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - state_manager.c
+      - state_manager.h
+      - runahead.c
+      - runahead.h
+      - runloop.h
+      - core_load_check.h
+      - core_instance.c
+      - core_instance.h
+      - samples/state_rewind/**
+      - samples/runahead/**
+      - samples/runloop/core_instance/**
+      - tasks/task_nbio_slice.c
+      - tasks/tasks_internal.h
+      - libretro-common/queues/task_queue.c
+      - libretro-common/rthreads/rthreads.c
+      - .github/workflows/Linux-state-runahead-tests.yml
+  pull_request:
+    branches: [master]
+    paths:
+      - state_manager.c
+      - state_manager.h
+      - runahead.c
+      - runahead.h
+      - runloop.h
+      - core_load_check.h
+      - core_instance.c
+      - core_instance.h
+      - samples/state_rewind/**
+      - samples/runahead/**
+      - samples/runloop/core_instance/**
+      - tasks/task_nbio_slice.c
+      - tasks/tasks_internal.h
+      - libretro-common/queues/task_queue.c
+      - libretro-common/rthreads/rthreads.c
+      - .github/workflows/Linux-state-runahead-tests.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Link with lld
+        run: sh .github/workflows/scripts/use-lld.sh
+      - name: state_rewind
+        run: make -C samples/state_rewind clean check
+      - name: runahead
+        run: make -C samples/runahead clean check
+      - name: core_instance
+        run: make -C samples/runloop/core_instance clean check
+
+  sanitize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ASAN_OPTIONS: abort_on_error=1:detect_leaks=1:print_stacktrace=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Link with lld
+        run: sh .github/workflows/scripts/use-lld.sh
+      - name: state_rewind (ASan + UBSan)
+        run: make -C samples/state_rewind clean check SANITIZER=address,undefined
+      - name: runahead (ASan + UBSan)
+        run: make -C samples/runahead clean check SANITIZER=address,undefined
+      - name: core_instance (ASan + UBSan)
+        run: make -C samples/runloop/core_instance clean check SANITIZER=address,undefined

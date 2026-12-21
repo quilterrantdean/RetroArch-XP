@@ -1,0 +1,1204 @@
+/* Copyright  (C) 2010-2020 The RetroArch team
+ *
+ * ---------------------------------------------------------------------------------------
+ * The following license statement only applies to this file (rjpeg_test.c).
+ * ---------------------------------------------------------------------------------------
+ *
+ * Permission is hereby granted, free of charge,
+ * to any person obtaining a copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation the rights to
+ * use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software,
+ * and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+ * IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+ * WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+
+/* rjpeg regression tests.
+ *
+ * Each case here corresponds to a defect that was actually observed, so
+ * that the specific shape of the bug cannot come back unnoticed:
+ *
+ *   prefix_matches_whole
+ *     The entropy bit buffer reads ahead of the decode position.  When a
+ *     resident frontier is in play the read-ahead must not cross it, or
+ *     the decoder consumes bytes that have not arrived and commits an MCU
+ *     row from them.  Feeding the same image in every chunk size must
+ *     therefore produce exactly the whole-buffer output.
+ *
+ *   bad_dc_category_baseline / bad_dc_category_progressive
+ *     A DC magnitude category comes straight out of a Huffman table and
+ *     is used both as a shift count and as an index into the bmask/bias
+ *     tables.  A corrupt DHT can make it arbitrary, so it has to be range
+ *     checked; unchecked it reads those tables out of bounds and shifts
+ *     by more than the bit-buffer width.  Both streams below carry a DHT
+ *     whose first DC symbol is 0x40.  They must be rejected, not decoded,
+ *     and must not fault.  Run this file under ASan/UBSan to get the full
+ *     value: without the range check both cases trip them.
+ *
+ *   truncation_never_faults
+ *     Every truncation of a valid stream must either decode or fail
+ *     cleanly.  A truncated stream has no single correct output, so this
+ *     asserts termination and memory safety only, not pixels.
+ *
+ *   sync_matches_iterative
+ *     The monolithic and the iterative drivers must agree bit for bit.
+ *
+ *   rows_match_image
+ *     rjpeg_decode_rows writes the rows rjpeg_process_image makes, byte
+ *     for byte, in either byte order, into the caller's rows, its own or
+ *     a mix, for each layout the decoder has a separate path for (4:2:0,
+ *     4:2:2, 4:4:4, grayscale, progressive, CMYK), with no byte written
+ *     past a row; a size the caller refuses writes nothing; and once each
+ *     image has been decoded, decoding them all again takes no memory
+ *     (counted where the linker can wrap malloc).
+ *
+ * Build and run:  make && ./rjpeg_test
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#include <formats/rjpeg.h>
+#include <formats/image.h>
+
+#include "rjpeg_rows_fixtures.h"
+
+/* The decoder's allocations, counted: the Makefile links with
+ * --wrap=malloc,--wrap=calloc where the linker has it */
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+static unsigned long allocs;
+static size_t largest_calloc;
+void *__real_malloc(size_t n);
+void *__real_calloc(size_t n, size_t m);
+static bool fail_row_alloc;
+void *__wrap_malloc(size_t n)
+{
+   allocs++;
+   if (fail_row_alloc)
+   {
+      fail_row_alloc = false;
+      return NULL;
+   }
+   return __real_malloc(n);
+}
+void *__wrap_calloc(size_t n, size_t m)
+{
+   allocs++;
+   if (n * m > largest_calloc) largest_calloc = n * m;
+   return __real_calloc(n, m);
+}
+#endif
+
+static const unsigned char rjpeg_valid[] = {
+   0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+   0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43,
+   0x00, 0x06, 0x04, 0x05, 0x06, 0x05, 0x04, 0x06, 0x06, 0x05, 0x06, 0x07,
+   0x07, 0x06, 0x08, 0x0a, 0x10, 0x0a, 0x0a, 0x09, 0x09, 0x0a, 0x14, 0x0e,
+   0x0f, 0x0c, 0x10, 0x17, 0x14, 0x18, 0x18, 0x17, 0x14, 0x16, 0x16, 0x1a,
+   0x1d, 0x25, 0x1f, 0x1a, 0x1b, 0x23, 0x1c, 0x16, 0x16, 0x20, 0x2c, 0x20,
+   0x23, 0x26, 0x27, 0x29, 0x2a, 0x29, 0x19, 0x1f, 0x2d, 0x30, 0x2d, 0x28,
+   0x30, 0x25, 0x28, 0x29, 0x28, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x07, 0x07,
+   0x07, 0x0a, 0x08, 0x0a, 0x13, 0x0a, 0x0a, 0x13, 0x28, 0x1a, 0x16, 0x1a,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x11, 0x00, 0x18, 0x03,
+   0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
+   0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+   0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00,
+   0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05, 0x04, 0x04, 0x00,
+   0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+   0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81,
+   0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24,
+   0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25,
+   0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a,
+   0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56,
+   0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+   0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86,
+   0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+   0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3,
+   0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6,
+   0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9,
+   0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1,
+   0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00,
+   0x1f, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+   0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+   0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00,
+   0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00,
+   0x01, 0x02, 0x77, 0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31,
+   0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 0x08,
+   0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
+   0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18,
+   0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39,
+   0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55,
+   0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+   0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84,
+   0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+   0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa,
+   0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4,
+   0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7,
+   0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+   0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00,
+   0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xe2,
+   0x6e, 0xbc, 0x59, 0xa9, 0x6a, 0x33, 0x5b, 0xdb, 0x69, 0xc8, 0xd6, 0xf2,
+   0x22, 0x79, 0x6d, 0x22, 0xcb, 0xf3, 0x38, 0x1d, 0x32, 0x71, 0xe9, 0xc7,
+   0x1d, 0x69, 0xd6, 0x32, 0x6a, 0x6c, 0xec, 0xa6, 0x6c, 0xc9, 0xfc, 0x5b,
+   0xa4, 0x3c, 0x63, 0xd7, 0x8a, 0xca, 0xbb, 0x1f, 0x62, 0xbd, 0x37, 0x36,
+   0xc6, 0x35, 0x62, 0x7e, 0xe0, 0x4d, 0xa8, 0xa3, 0xfb, 0xb8, 0xeb, 0xf8,
+   0xfb, 0xd7, 0x67, 0xe1, 0xab, 0xd9, 0x2f, 0x81, 0x94, 0xbf, 0x92, 0x02,
+   0x94, 0x62, 0xc4, 0x49, 0xb7, 0x23, 0x80, 0x17, 0x82, 0x46, 0x7f, 0x2a,
+   0xe2, 0x93, 0xe6, 0x7e, 0xf3, 0x3d, 0xcf, 0x6b, 0x52, 0x9c, 0x79, 0xe9,
+   0x68, 0x86, 0xb6, 0xbf, 0xa8, 0x69, 0xba, 0x75, 0xca, 0xce, 0xd0, 0x5d,
+   0xa5, 0xc0, 0x19, 0x6f, 0x3b, 0x2e, 0xa7, 0x23, 0x24, 0x1c, 0x73, 0x90,
+   0x31, 0x45, 0x59, 0xbb, 0xd3, 0x0c, 0x77, 0x26, 0x7b, 0xd8, 0x2c, 0x2e,
+   0x5d, 0xb9, 0xdc, 0x72, 0x32, 0x31, 0x81, 0xc6, 0x70, 0x3e, 0x9d, 0x28,
+   0xab, 0x8b, 0x69, 0x59, 0x48, 0xa8, 0xe2, 0x29, 0x35, 0x79, 0xea, 0xdf,
+   0xcb, 0xf2, 0x38, 0x0d, 0x57, 0xa7, 0xfc, 0x0a, 0xb6, 0xfc, 0x25, 0xff,
+   0x00, 0x1f, 0x07, 0xfd, 0xcf, 0xea, 0x28, 0xa2, 0xb1, 0xea, 0x37, 0xfc,
+   0x19, 0x7a, 0x1d, 0x76, 0xa5, 0xfe, 0xa3, 0xf0, 0xa2, 0x8a, 0x28, 0x47,
+   0x94, 0x8f, 0xff, 0xd9,
+};
+
+static const unsigned char rjpeg_bad_dc_baseline[] = {
+   0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+   0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43,
+   0x00, 0x06, 0x04, 0x05, 0x06, 0x05, 0x04, 0x06, 0x06, 0x05, 0x06, 0x07,
+   0x07, 0x06, 0x08, 0x0a, 0x10, 0x0a, 0x0a, 0x09, 0x09, 0x0a, 0x14, 0x0e,
+   0x0f, 0x0c, 0x10, 0x17, 0x14, 0x18, 0x18, 0x17, 0x14, 0x16, 0x16, 0x1a,
+   0x1d, 0x25, 0x1f, 0x1a, 0x1b, 0x23, 0x1c, 0x16, 0x16, 0x20, 0x2c, 0x20,
+   0x23, 0x26, 0x27, 0x29, 0x2a, 0x29, 0x19, 0x1f, 0x2d, 0x30, 0x2d, 0x28,
+   0x30, 0x25, 0x28, 0x29, 0x28, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x07, 0x07,
+   0x07, 0x0a, 0x08, 0x0a, 0x13, 0x0a, 0x0a, 0x13, 0x28, 0x1a, 0x16, 0x1a,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x11, 0x00, 0x18, 0x03,
+   0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
+   0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0x02, 0x03, 0x04, 0x05,
+   0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00,
+   0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05, 0x05, 0x04, 0x04, 0x00,
+   0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+   0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81,
+   0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24,
+   0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25,
+   0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a,
+   0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56,
+   0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+   0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86,
+   0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+   0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3,
+   0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6,
+   0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9,
+   0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1,
+   0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00,
+   0x1f, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+   0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+   0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00,
+   0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00,
+   0x01, 0x02, 0x77, 0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31,
+   0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 0x08,
+   0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
+   0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18,
+   0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39,
+   0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55,
+   0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+   0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84,
+   0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
+   0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa,
+   0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4,
+   0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7,
+   0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea,
+   0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00,
+   0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xe2,
+   0x6e, 0xbc, 0x59, 0xa9, 0x6a, 0x33, 0x5b, 0xdb, 0x69, 0xc8, 0xd6, 0xf2,
+   0x22, 0x79, 0x6d, 0x22, 0xcb, 0xf3, 0x38, 0x1d, 0x32, 0x71, 0xe9, 0xc7,
+   0x1d, 0x69, 0xd6, 0x32, 0x6a, 0x6c, 0xec, 0xa6, 0x6c, 0xc9, 0xfc, 0x5b,
+   0xa4, 0x3c, 0x63, 0xd7, 0x8a, 0xca, 0xbb, 0x1f, 0x62, 0xbd, 0x37, 0x36,
+   0xc6, 0x35, 0x62, 0x7e, 0xe0, 0x4d, 0xa8, 0xa3, 0xfb, 0xb8, 0xeb, 0xf8,
+   0xfb, 0xd7, 0x67, 0xe1, 0xab, 0xd9, 0x2f, 0x81, 0x94, 0xbf, 0x92, 0x02,
+   0x94, 0x62, 0xc4, 0x49, 0xb7, 0x23, 0x80, 0x17, 0x82, 0x46, 0x7f, 0x2a,
+   0xe2, 0x93, 0xe6, 0x7e, 0xf3, 0x3d, 0xcf, 0x6b, 0x52, 0x9c, 0x79, 0xe9,
+   0x68, 0x86, 0xb6, 0xbf, 0xa8, 0x69, 0xba, 0x75, 0xca, 0xce, 0xd0, 0x5d,
+   0xa5, 0xc0, 0x19, 0x6f, 0x3b, 0x2e, 0xa7, 0x23, 0x24, 0x1c, 0x73, 0x90,
+   0x31, 0x45, 0x59, 0xbb, 0xd3, 0x0c, 0x77, 0x26, 0x7b, 0xd8, 0x2c, 0x2e,
+   0x5d, 0xb9, 0xdc, 0x72, 0x32, 0x31, 0x81, 0xc6, 0x70, 0x3e, 0x9d, 0x28,
+   0xab, 0x8b, 0x69, 0x59, 0x48, 0xa8, 0xe2, 0x29, 0x35, 0x79, 0xea, 0xdf,
+   0xcb, 0xf2, 0x38, 0x0d, 0x57, 0xa7, 0xfc, 0x0a, 0xb6, 0xfc, 0x25, 0xff,
+   0x00, 0x1f, 0x07, 0xfd, 0xcf, 0xea, 0x28, 0xa2, 0xb1, 0xea, 0x37, 0xfc,
+   0x19, 0x7a, 0x1d, 0x76, 0xa5, 0xfe, 0xa3, 0xf0, 0xa2, 0x8a, 0x28, 0x47,
+   0x94, 0x8f, 0xff, 0xd9,
+};
+
+static const unsigned char rjpeg_bad_dc_progressive[] = {
+   0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+   0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43,
+   0x00, 0x06, 0x04, 0x05, 0x06, 0x05, 0x04, 0x06, 0x06, 0x05, 0x06, 0x07,
+   0x07, 0x06, 0x08, 0x0a, 0x10, 0x0a, 0x0a, 0x09, 0x09, 0x0a, 0x14, 0x0e,
+   0x0f, 0x0c, 0x10, 0x17, 0x14, 0x18, 0x18, 0x17, 0x14, 0x16, 0x16, 0x1a,
+   0x1d, 0x25, 0x1f, 0x1a, 0x1b, 0x23, 0x1c, 0x16, 0x16, 0x20, 0x2c, 0x20,
+   0x23, 0x26, 0x27, 0x29, 0x2a, 0x29, 0x19, 0x1f, 0x2d, 0x30, 0x2d, 0x28,
+   0x30, 0x25, 0x28, 0x29, 0x28, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x07, 0x07,
+   0x07, 0x0a, 0x08, 0x0a, 0x13, 0x0a, 0x0a, 0x13, 0x28, 0x1a, 0x16, 0x1a,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+   0x28, 0x28, 0xff, 0xc2, 0x00, 0x11, 0x08, 0x00, 0x11, 0x00, 0x18, 0x03,
+   0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00,
+   0x18, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x05, 0x01, 0x04, 0x03, 0xff,
+   0xc4, 0x00, 0x18, 0x01, 0x00, 0x03, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x04, 0x01,
+   0x03, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x10, 0x03, 0x10,
+   0x00, 0x00, 0x01, 0x89, 0xbc, 0x96, 0xb8, 0x5d, 0x8f, 0x43, 0x6c, 0x0e,
+   0xd1, 0x0a, 0xe0, 0x97, 0xff, 0xc4, 0x00, 0x1d, 0x10, 0x00, 0x02, 0x02,
+   0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   0x00, 0x02, 0x03, 0x00, 0x01, 0x04, 0x11, 0x13, 0x22, 0x31, 0x32, 0xff,
+   0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x05, 0x02, 0x2c, 0xb6, 0x32,
+   0xc2, 0xd9, 0x37, 0xd8, 0xb5, 0x97, 0x03, 0xc6, 0x3b, 0x38, 0x4b, 0xd0,
+   0x9b, 0x31, 0x3d, 0x33, 0xaf, 0xff, 0xc4, 0x00, 0x1c, 0x11, 0x00, 0x02,
+   0x01, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   0x00, 0x00, 0x01, 0x02, 0x00, 0x03, 0x10, 0x11, 0x12, 0x41, 0x42, 0xff,
+   0xda, 0x00, 0x08, 0x01, 0x03, 0x01, 0x01, 0x3f, 0x01, 0xd9, 0x94, 0x65,
+   0x60, 0xa8, 0xbd, 0x9e, 0x0d, 0xbf, 0xff, 0xc4, 0x00, 0x19, 0x11, 0x00,
+   0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   0x00, 0x00, 0x00, 0x01, 0x00, 0x10, 0x21, 0x31, 0x71, 0xff, 0xda, 0x00,
+   0x08, 0x01, 0x02, 0x01, 0x01, 0x3f, 0x01, 0x33, 0x68, 0x6b, 0xff, 0x00,
+   0xff, 0xc4, 0x00, 0x20, 0x10, 0x00, 0x02, 0x01, 0x03, 0x04, 0x03, 0x00,
+   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x11, 0x00,
+   0x01, 0x12, 0x31, 0x03, 0x20, 0x21, 0x22, 0x61, 0x71, 0xa1, 0xff, 0xda,
+   0x00, 0x08, 0x01, 0x01, 0x00, 0x06, 0x3f, 0x02, 0x11, 0xd3, 0xeb, 0x5c,
+   0x37, 0x33, 0xcf, 0xb8, 0x4d, 0x15, 0xde, 0x65, 0xc2, 0xa3, 0xc7, 0xd8,
+   0xce, 0x80, 0x5b, 0x3f, 0xff, 0xc4, 0x00, 0x20, 0x10, 0x01, 0x00, 0x02,
+   0x01, 0x02, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   0x00, 0x01, 0x00, 0x11, 0x31, 0x21, 0x41, 0x10, 0x51, 0x61, 0x71, 0x81,
+   0xb1, 0xc1, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x21,
+   0x2a, 0x10, 0x2c, 0x35, 0x31, 0xaa, 0x77, 0xae, 0x12, 0x8c, 0xf7, 0x66,
+   0x4d, 0xa0, 0x79, 0x55, 0x07, 0x49, 0x91, 0x63, 0x4d, 0xe1, 0xe2, 0x6b,
+   0x96, 0x77, 0x9f, 0x53, 0xd1, 0xc3, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01,
+   0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x00, 0x10, 0x28, 0xc7, 0x7c, 0xff,
+   0xc4, 0x00, 0x1b, 0x11, 0x01, 0x01, 0x00, 0x01, 0x05, 0x00, 0x00, 0x00,
+   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x11, 0x21,
+   0x41, 0x81, 0xa1, 0xb1, 0xff, 0xda, 0x00, 0x08, 0x01, 0x03, 0x01, 0x01,
+   0x3f, 0x10, 0xda, 0x32, 0x49, 0x9d, 0x6b, 0xc7, 0x93, 0xd1, 0x17, 0xff,
+   0xc4, 0x00, 0x18, 0x11, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00,
+   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x11, 0x21,
+   0x41, 0xff, 0xda, 0x00, 0x08, 0x01, 0x02, 0x01, 0x01, 0x3f, 0x10, 0x5a,
+   0xea, 0x48, 0x61, 0x3d, 0x8b, 0xff, 0xc4, 0x00, 0x1f, 0x10, 0x00, 0x02,
+   0x03, 0x00, 0x02, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   0x00, 0x00, 0x01, 0x11, 0x00, 0x21, 0x31, 0x51, 0x61, 0x71, 0x81, 0x91,
+   0xb1, 0xf0, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x10,
+   0xc1, 0x38, 0xc2, 0x8c, 0x65, 0x71, 0x55, 0xb0, 0x94, 0x6e, 0x42, 0x97,
+   0x35, 0x02, 0x6b, 0x83, 0xb0, 0xcc, 0x32, 0x0a, 0xb6, 0x02, 0x82, 0xf3,
+   0x90, 0x72, 0xab, 0xa6, 0xfb, 0xee, 0x0c, 0x26, 0xa0, 0x46, 0x21, 0x60,
+   0xa0, 0x28, 0x48, 0x7f, 0x10, 0xe5, 0xbf, 0xcc, 0xc3, 0x09, 0x0a, 0x68,
+   0x78, 0xc9, 0x98, 0xdb, 0xf7, 0x44, 0xfa, 0x67, 0xff, 0xd9,
+};
+
+/* 8x8 grayscale streams, every code one bit long.  All tables come
+ * before the first SOS so drop_segments() can remove them. */
+#define TINY_ONES8 1, 1, 1, 1, 1, 1, 1, 1
+#define TINY_DQT 0xff, 0xdb, 0x00, 0x43, 0x00, \
+   TINY_ONES8, TINY_ONES8, TINY_ONES8, TINY_ONES8, \
+   TINY_ONES8, TINY_ONES8, TINY_ONES8, TINY_ONES8
+#define TINY_SOF(m) 0xff, (m), 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, \
+   0x01, 0x01, 0x11, 0x00
+#define TINY_DHT(tc) 0xff, 0xc4, 0x00, 0x14, (tc), \
+   1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00
+#define TINY_SOS(ss, se) 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, \
+   (ss), (se), 0x00
+
+static const unsigned char rjpeg_tiny_baseline[] = {
+   0xff, 0xd8, TINY_DQT, TINY_SOF(0xc0), TINY_DHT(0x00), TINY_DHT(0x10),
+   TINY_SOS(0, 63), 0x3f, 0xff, 0xd9
+};
+
+static const unsigned char rjpeg_tiny_progressive[] = {
+   0xff, 0xd8, TINY_DQT, TINY_SOF(0xc2), TINY_DHT(0x00), TINY_DHT(0x10),
+   TINY_SOS(0, 0), 0x7f, TINY_SOS(1, 63), 0x7f, 0xff, 0xd9
+};
+
+/* No DC scan: every coefficient must read as zero. */
+static const unsigned char rjpeg_tiny_ac_only[] = {
+   0xff, 0xd8, TINY_DQT, TINY_SOF(0xc2), TINY_DHT(0x10),
+   TINY_SOS(1, 63), 0x7f, 0xff, 0xd9
+};
+
+static int failures;
+
+static void check(int cond, const char *what)
+{
+   if (!cond)
+   {
+      printf("  FAIL  %s\n", what);
+      failures++;
+   }
+}
+
+static uint64_t fnv(const unsigned char *p, size_t n)
+{
+   uint64_t h = 1469598103934665603ULL;
+   size_t   i;
+   for (i = 0; i < n; i++)
+      h = (h ^ p[i]) * 1099511628211ULL;
+   return h;
+}
+
+/* Decode the whole buffer at once.  use_iterate selects the driver.
+ * Returns the output checksum, or 0 with *ok cleared. */
+static uint64_t decode_whole(const unsigned char *jpg, size_t len,
+      int use_iterate, unsigned *w, unsigned *h, int *ok)
+{
+   rjpeg_t  *r    = rjpeg_alloc();
+   uint32_t *data = NULL;
+   uint64_t  sum  = 0;
+   int       ret  = IMAGE_PROCESS_ERROR;
+
+   *ok = 0;
+   if (!r)
+      return 0;
+   if (rjpeg_set_buf_ptr(r, (void*)jpg, len))
+   {
+      if (use_iterate)
+      {
+         rjpeg_set_out_rgba(r, true);
+         if (rjpeg_start(r))
+            while (rjpeg_iterate_image(r)) { }
+      }
+      do
+      {
+         ret = rjpeg_process_image(r, (void**)&data, len, w, h, true);
+      } while (ret == IMAGE_PROCESS_NEXT);
+   }
+
+   if (ret == IMAGE_PROCESS_END && data)
+   {
+      sum = fnv((const unsigned char*)data, (size_t)*w * (size_t)*h * 4);
+      *ok = 1;
+   }
+   free(data);
+   rjpeg_free(r);
+   return sum;
+}
+
+/* Decode while revealing the buffer chunk bytes at a time, the way a
+ * caller streaming a file off disk would. */
+static uint64_t decode_prefix(const unsigned char *jpg, size_t len,
+      size_t chunk, unsigned *w, unsigned *h, int *ok)
+{
+   rjpeg_t  *r     = rjpeg_alloc();
+   uint32_t *data  = NULL;
+   uint64_t  sum   = 0;
+   size_t    avail = chunk < len ? chunk : len;
+   int       ret   = IMAGE_PROCESS_ERROR;
+
+   *ok = 0;
+   if (!r)
+      return 0;
+   if (!rjpeg_set_buf_ptr(r, (void*)jpg, len))
+   {
+      rjpeg_free(r);
+      return 0;
+   }
+   rjpeg_set_out_rgba(r, true);
+   rjpeg_set_avail(r, avail);
+
+   /* The header must be resident before the decode can start. */
+   while (!rjpeg_header_ready(jpg, avail) && avail < len)
+   {
+      avail += chunk;
+      if (avail > len)
+         avail = len;
+      rjpeg_set_avail(r, avail);
+   }
+
+   if (rjpeg_start(r))
+   {
+      for (;;)
+      {
+         while (rjpeg_iterate_image(r)) { }
+         if (!rjpeg_need_more(r) || avail >= len)
+            break;
+         avail += chunk;
+         if (avail > len)
+            avail = len;
+         rjpeg_set_avail(r, avail);
+      }
+      do
+      {
+         ret = rjpeg_process_image(r, (void**)&data, len, w, h, true);
+      } while (ret == IMAGE_PROCESS_NEXT);
+   }
+
+   if (ret == IMAGE_PROCESS_END && data)
+   {
+      sum = fnv((const unsigned char*)data, (size_t)*w * (size_t)*h * 4);
+      *ok = 1;
+   }
+   free(data);
+   rjpeg_free(r);
+   return sum;
+}
+
+static void test_sync_matches_iterative(void)
+{
+   unsigned w = 0, h = 0, w2 = 0, h2 = 0;
+   int      ok = 0, ok2 = 0;
+   uint64_t a  = decode_whole(rjpeg_valid, sizeof(rjpeg_valid), 0, &w,  &h,  &ok);
+   uint64_t b  = decode_whole(rjpeg_valid, sizeof(rjpeg_valid), 1, &w2, &h2, &ok2);
+
+   printf("sync_matches_iterative\n");
+   check(ok && ok2,               "both drivers decode the reference image");
+   check(w == 24 && h == 17,      "synchronous geometry is 24x17");
+   check(w2 == 24 && h2 == 17,    "iterative geometry is 24x17");
+   check(a == b,                  "synchronous and iterative agree bit for bit");
+}
+
+static void test_prefix_matches_whole(void)
+{
+   static const size_t chunks[] =
+      { 1, 2, 3, 5, 7, 11, 16, 32, 64, 128, 256, 997, 4096, 65536 };
+   unsigned w = 0, h = 0;
+   int      ok = 0;
+   uint64_t ref = decode_whole(rjpeg_valid, sizeof(rjpeg_valid), 1, &w, &h, &ok);
+   size_t   i;
+
+   printf("prefix_matches_whole\n");
+   check(ok, "reference decode succeeds");
+
+   for (i = 0; i < sizeof(chunks) / sizeof(chunks[0]); i++)
+   {
+      unsigned pw = 0, ph = 0;
+      int      pok = 0;
+      uint64_t got = decode_prefix(rjpeg_valid, sizeof(rjpeg_valid),
+            chunks[i], &pw, &ph, &pok);
+      char     msg[96];
+
+      sprintf(msg, "chunk size %u reproduces the whole-buffer output",
+            (unsigned)chunks[i]);
+      check(pok && got == ref && pw == w && ph == h, msg);
+   }
+}
+
+/* Decode with the file resident up to `frontier`, then all of it: the
+ * two-step feed a reader makes when one read stops anywhere in the
+ * entropy data.  The first step stalls at the frontier, the second
+ * retries the stalled row with the whole file in. */
+static uint64_t decode_two_step(const unsigned char *jpg, size_t len,
+      size_t frontier, unsigned *w, unsigned *h, int *ok)
+{
+   rjpeg_t  *r    = rjpeg_alloc();
+   uint32_t *data = NULL;
+   uint64_t  sum  = 0;
+   int       ret  = IMAGE_PROCESS_ERROR;
+
+   *ok = 0;
+   if (!r)
+      return 0;
+   rjpeg_set_buf_ptr(r, (void*)jpg, len);
+   rjpeg_set_out_rgba(r, true);
+   rjpeg_set_avail(r, frontier);
+   if (rjpeg_start(r))
+   {
+      while (rjpeg_iterate_image(r)) { }
+      rjpeg_set_avail(r, len);
+      while (rjpeg_iterate_image(r)) { }
+      /* The loader gives up on an image the iteration failed, so a
+       * failure must not be hidden by process_image's own decode. */
+      if (rjpeg_is_valid(r))
+      do
+      {
+         ret = rjpeg_process_image(r, (void**)&data, len, w, h, true);
+      } while (ret == IMAGE_PROCESS_NEXT);
+   }
+   if (ret == IMAGE_PROCESS_END && data)
+   {
+      sum = fnv((const unsigned char*)data, (size_t)*w * (size_t)*h * 4);
+      *ok = 1;
+   }
+   free(data);
+   rjpeg_free(r);
+   return sum;
+}
+
+/* Every frontier from the end of the header to the end of the file,
+ * on every fixture.  Two bugs lived here: the retry of a stalled row
+ * kept the stall flag once the whole file was in and failed the
+ * image; and an 0xFF as the last resident byte was taken for the end
+ * of data (or for stuffing), so the row completed on zero bits and
+ * was kept, and everything after it decoded wrong. */
+static void test_frontier_sweep(void)
+{
+   static const struct { const unsigned char *jpg; size_t len; const char *name; }
+   fx[] = {
+      { rjpeg_valid, sizeof(rjpeg_valid), "valid" },
+      { rows_420,    sizeof(rows_420),    "420"   },
+      { rows_422,    sizeof(rows_422),    "422"   },
+      { rows_444,    sizeof(rows_444),    "444"   },
+      { rows_gray,   sizeof(rows_gray),   "gray"  },
+      { rows_prog,   sizeof(rows_prog),   "prog"  },
+      { rows_cmyk,   sizeof(rows_cmyk),   "cmyk"  },
+      { rows_ff_edge, sizeof(rows_ff_edge), "ff_edge" },
+   };
+   size_t i;
+
+   printf("frontier_sweep\n");
+   for (i = 0; i < sizeof(fx) / sizeof(fx[0]); i++)
+   {
+      unsigned w = 0, h = 0;
+      int      ok = 0;
+      unsigned bad = 0;
+      size_t   f;
+      uint64_t ref = decode_whole(fx[i].jpg, fx[i].len, 1, &w, &h, &ok);
+      char     msg[96];
+
+      for (f = 1; f < fx[i].len; f++)
+      {
+         unsigned pw = 0, ph = 0;
+         int      pok = 0;
+         uint64_t got;
+         if (!rjpeg_header_ready(fx[i].jpg, f))
+            continue;
+         got = decode_two_step(fx[i].jpg, fx[i].len, f, &pw, &ph, &pok);
+         if (!(pok && got == ref && pw == w && ph == h))
+            bad++;
+      }
+      if (fx[i].jpg == rows_prog)
+      {
+         unsigned pw = 0, ph = 0;
+         int pok = 0;
+         uint64_t got = decode_prefix(rows_prog, sizeof(rows_prog), 1, &pw, &ph, &pok);
+         check(rjpeg_header_ready(rows_prog, sizeof(rows_prog) - 1)
+               && pok && pw == w && ph == h && got == ref,
+               "progressive scans resume one byte at a time");
+      }
+      sprintf(msg, "%s: every frontier reproduces the whole-buffer output",
+            fx[i].name);
+      check(ok && !bad, msg);
+   }
+}
+
+/* A grayscale image's sampling factors say nothing (one component, its
+ * scans one block an MCU): 2x2, 2x1, 1x2 or 4x4, rows_gray must decode
+ * as its own 1x1 self - whole, fed in pieces, and from every frontier -
+ * which is what lets the decoder read them all as 1x1 and stream them */
+static void test_gray_sampling(void)
+{
+   static const unsigned char factors[] = { 0x22, 0x21, 0x12, 0x44 };
+   static const size_t        chunks[]  = { 1, 7, 97 };
+   unsigned char jpg[sizeof(rows_gray)];
+   unsigned  w = 0, h = 0;
+   int       ok = 0;
+   uint64_t  ref = decode_whole(rows_gray, sizeof(rows_gray), 1, &w, &h, &ok);
+   size_t    at, i, k, f;
+
+   printf("gray_sampling\n");
+   check(ok, "reference decode succeeds");
+   /* SOF: marker, length, precision, height, width, count, id, factors */
+   for (at = 2; at + 12 < sizeof(rows_gray); at++)
+      if (rows_gray[at] == 0xFF && (rows_gray[at + 1] & 0xFC) == 0xC0)
+         break;
+   check(at + 12 < sizeof(rows_gray) && rows_gray[at + 9] == 1
+         && rows_gray[at + 11] == 0x11, "rows_gray is one 1x1 component");
+
+   for (i = 0; i < sizeof(factors); i++)
+   {
+      unsigned bad = 0;
+      char     msg[96];
+      memcpy(jpg, rows_gray, sizeof(jpg));
+      jpg[at + 11] = factors[i];
+      {
+         unsigned pw = 0, ph = 0;
+         int      pok = 0;
+         if (     decode_whole(jpg, sizeof(jpg), 0, &pw, &ph, &pok) != ref
+               || !pok || pw != w || ph != h)
+            bad++;
+         if (     decode_whole(jpg, sizeof(jpg), 1, &pw, &ph, &pok) != ref
+               || !pok || pw != w || ph != h)
+            bad++;
+      }
+      for (k = 0; k < sizeof(chunks) / sizeof(chunks[0]); k++)
+      {
+         unsigned pw = 0, ph = 0;
+         int      pok = 0;
+         if (     decode_prefix(jpg, sizeof(jpg), chunks[k], &pw, &ph, &pok)
+                     != ref || !pok || pw != w || ph != h)
+            bad++;
+      }
+      for (f = 1; f < sizeof(jpg); f++)
+      {
+         unsigned pw = 0, ph = 0;
+         int      pok = 0;
+         if (!rjpeg_header_ready(jpg, f))
+            continue;
+         if (     decode_two_step(jpg, sizeof(jpg), f, &pw, &ph, &pok) != ref
+               || !pok || pw != w || ph != h)
+            bad++;
+      }
+      sprintf(msg, "factors %02x decode as 1x1, whole, in pieces and "
+            "from every frontier", factors[i]);
+      check(!bad, msg);
+   }
+}
+
+static void test_bad_dc_category(const unsigned char *jpg, size_t len,
+      const char *label)
+{
+   unsigned w = 0, h = 0;
+   int      ok = 0;
+   int      m;
+
+   printf("%s\n", label);
+   for (m = 0; m <= 1; m++)
+   {
+      /* The point is that this returns at all, and reports failure
+       * rather than handing back a decoded image built from an
+       * out-of-range magnitude category. */
+      decode_whole(jpg, len, m, &w, &h, &ok);
+      check(!ok, m ? "iterative driver rejects the stream"
+                   : "synchronous driver rejects the stream");
+   }
+}
+
+static void test_truncation_never_faults(void)
+{
+   size_t len = sizeof(rjpeg_valid);
+   size_t cut;
+   int    decoded = 0, rejected = 0;
+
+   printf("truncation_never_faults\n");
+   for (cut = 1; cut < len; cut++)
+   {
+      unsigned w = 0, h = 0;
+      int      ok = 0;
+      decode_whole(rjpeg_valid, cut, 1, &w, &h, &ok);
+      if (ok)
+         decoded++;
+      else
+         rejected++;
+   }
+   check(decoded + rejected == (int)len - 1,
+         "every truncation length terminates");
+   printf("        (%d decoded, %d rejected of %d lengths)\n",
+         decoded, rejected, (int)len - 1);
+}
+
+/* Copy a stream without its segments of type marker, or only the one
+ * whose first payload byte is match when match >= 0. */
+static size_t drop_segments(unsigned char *dst, const unsigned char *src,
+      size_t len, unsigned char marker, int match)
+{
+   size_t in = 2, out = 2;
+
+   memcpy(dst, src, 2);
+   while (in + 4 <= len && src[in] == 0xff && src[in + 1] != 0xda)
+   {
+      size_t seg = 2 + (((size_t)src[in + 2] << 8) | src[in + 3]);
+      if (src[in + 1] != marker || (match >= 0 && src[in + 4] != match))
+      {
+         memcpy(dst + out, src + in, seg);
+         out += seg;
+      }
+      in += seg;
+   }
+   memcpy(dst + out, src + in, len - in);
+   return out + (len - in);
+}
+
+static void expect_decode(const unsigned char *jpg, size_t len, int want,
+      const char *what)
+{
+   int m;
+
+   for (m = 0; m <= 1; m++)
+   {
+      unsigned w = 0, h = 0;
+      int      ok = 0;
+      decode_whole(jpg, len, m, &w, &h, &ok);
+      check(ok == want, what);
+   }
+}
+
+static void test_tables_on(const unsigned char *jpg, size_t len)
+{
+   static unsigned char buf[4096];
+
+   expect_decode(jpg, len, 1, "complete stream decodes");
+   expect_decode(buf, drop_segments(buf, jpg, len, 0xdb, -1), 0,
+         "missing quantization table rejected");
+   expect_decode(buf, drop_segments(buf, jpg, len, 0xc4, 0x00), 0,
+         "missing DC Huffman table rejected");
+   expect_decode(buf, drop_segments(buf, jpg, len, 0xc4, 0x10), 0,
+         "missing AC Huffman table rejected");
+}
+
+static void test_undefined_tables(void)
+{
+   static unsigned char buf[4096];
+
+   printf("undefined_tables\n");
+   test_tables_on(rjpeg_tiny_baseline, sizeof(rjpeg_tiny_baseline));
+   test_tables_on(rjpeg_tiny_progressive, sizeof(rjpeg_tiny_progressive));
+   expect_decode(buf, drop_segments(buf, rjpeg_valid, sizeof(rjpeg_valid),
+         0xdb, -1), 0, "interleaved stream without DQT rejected");
+}
+
+static void test_unscanned_coefficients(void)
+{
+   uint32_t want[64];
+   uint64_t sum;
+   int      m;
+
+   printf("unscanned_coefficients\n");
+   for (m = 0; m < 64; m++)
+      want[m] = 0xff808080u;
+   sum = fnv((const unsigned char*)want, sizeof(want));
+   for (m = 0; m <= 1; m++)
+   {
+      unsigned w = 0, h = 0;
+      int      ok = 0;
+      uint64_t got = decode_whole(rjpeg_tiny_ac_only,
+            sizeof(rjpeg_tiny_ac_only), m, &w, &h, &ok);
+      check(ok && got == sum, "coefficients no scan wrote are zero");
+   }
+}
+
+/* The image rjpeg_process_image makes, in the order asked */
+static uint8_t *image_of(const unsigned char *jpg, size_t len, bool rgba,
+      unsigned *w, unsigned *h)
+{
+   rjpeg_t *r    = rjpeg_alloc();
+   void    *data = NULL;
+   int      ret  = IMAGE_PROCESS_ERROR;
+   if (r && rjpeg_set_buf_ptr(r, (void*)jpg, len))
+   {
+      rjpeg_set_out_rgba(r, rgba);
+      if (rjpeg_start(r))
+         while (rjpeg_iterate_image(r)) { }
+      do
+      {
+         ret = rjpeg_process_image(r, &data, len, w, h, rgba);
+      } while (ret == IMAGE_PROCESS_NEXT);
+   }
+   rjpeg_free(r);
+   if (ret != IMAGE_PROCESS_END)
+   {
+      free(data);
+      return NULL;
+   }
+   return (uint8_t*)data;
+}
+
+/* What the callbacks see */
+struct rows_ctx
+{
+   uint8_t **dst;      /* the caller's rows, one allocation each */
+   uint8_t  *img;      /* rows given to done(), gathered */
+   unsigned  w, h;
+   unsigned  next;     /* the row expected next */
+   int       mode;     /* 0: caller's rows, 1: rjpeg's, 2: every other */
+   int       refuse;   /* size() says no */
+   int       bad;      /* a row out of order, or written elsewhere */
+};
+
+static bool rows_size(void *user, unsigned w, unsigned h)
+{
+   struct rows_ctx *c = (struct rows_ctx*)user;
+   if (w != c->w || h != c->h)
+      c->bad = 1;
+   return !c->refuse;
+}
+
+static uint8_t *rows_row(void *user, unsigned y)
+{
+   struct rows_ctx *c = (struct rows_ctx*)user;
+   if (y != c->next || y >= c->h)
+   {
+      c->bad = 1;
+      return NULL;
+   }
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+   if (c->mode == 3 && y == 1)
+   {
+      fail_row_alloc = true;
+      return NULL;
+   }
+#endif
+   if (c->mode == 1 || (c->mode == 2 && (y & 1)))
+      return NULL;
+   return c->dst[y];
+}
+
+static void rows_done(void *user, unsigned y, const uint8_t *px)
+{
+   struct rows_ctx *c = (struct rows_ctx*)user;
+   int mine = !(c->mode == 1 || (c->mode == 2 && (y & 1)));
+   if (y != c->next || y >= c->h || (mine && px != c->dst[y]))
+   {
+      c->bad = 1;
+      return;
+   }
+   memcpy(c->img + (size_t)4 * c->w * y, px, (size_t)4 * c->w);
+   c->next++;
+}
+
+static void test_rows_match_image(void)
+{
+   static const struct
+   {
+      const unsigned char *jpg;
+      size_t               len;
+      const char          *name;
+   } files[] = {
+      { rows_420,  sizeof(rows_420),  "4:2:0" },
+      { rows_422,  sizeof(rows_422),  "4:2:2" },
+      { rows_444,  sizeof(rows_444),  "4:4:4" },
+      { rows_gray, sizeof(rows_gray), "grayscale" },
+      { rows_prog, sizeof(rows_prog), "progressive" },
+      { rows_cmyk, sizeof(rows_cmyk), "CMYK" },
+      { rjpeg_valid, sizeof(rjpeg_valid), "reference" },
+      { rjpeg_tiny_progressive, sizeof(rjpeg_tiny_progressive), "tiny progressive" }
+   };
+   const struct rjpeg_rows cb = { rows_size, rows_row, rows_done, NULL };
+   rjpeg_t *r = rjpeg_alloc();
+   unsigned pass, f;
+
+   printf("rows_match_image\n");
+
+   for (pass = 0; pass < 2; pass++)
+   {
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+      unsigned long before = allocs;
+#endif
+      for (f = 0; f < sizeof(files) / sizeof(files[0]); f++)
+      {
+         int mode, rgba;
+         for (rgba = 0; rgba < 2; rgba++)
+         for (mode = 0; mode < 3; mode++)
+         {
+            unsigned w = 0, h = 0, rw = 1, rh = 1, y;
+            uint8_t *want = image_of(files[f].jpg, files[f].len, rgba != 0, &w, &h);
+            struct rows_ctx c;
+            struct rjpeg_rows rows = cb;
+            char msg[128];
+            bool ok;
+            unsigned long n_before;
+
+            sprintf(msg, "%s decodes as an image", files[f].name);
+            check(want != NULL, msg);
+            if (!want)
+               continue;
+
+            memset(&c, 0, sizeof(c));
+            c.w    = w;
+            c.h    = h;
+            c.mode = mode;
+            c.img  = (uint8_t*)calloc((size_t)4 * w, h);
+            c.dst  = (uint8_t**)calloc(h, sizeof(*c.dst));
+            for (y = 0; y < h; y++)
+               c.dst[y] = (uint8_t*)malloc((size_t)4 * w);
+            rows.user = &c;
+
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+            n_before = allocs;
+#else
+            n_before = 0;
+#endif
+            ok = rjpeg_decode_rows(r, files[f].jpg, files[f].len,
+                  rgba != 0, &rows, &rw, &rh);
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+            if (pass == 1)
+            {
+               sprintf(msg, "%s again takes no memory", files[f].name);
+               check(allocs == n_before, msg);
+            }
+#endif
+            (void)n_before;
+            sprintf(msg, "%s, %s, %s rows: every row, in order, as the image",
+                  files[f].name, rgba ? "RGBA" : "BGRA",
+                  mode == 0 ? "caller's" : mode == 1 ? "rjpeg's" : "mixed");
+            check(ok && !c.bad && c.next == h && rw == w && rh == h
+                  && !memcmp(c.img, want, (size_t)4 * w * h), msg);
+
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+            if (!pass && !f && !rgba && !mode)
+            {
+               /* A caller-only decode left no fallback allocation. Fail
+                * the first missing row, then retry with mixed ownership. */
+               c.mode = 3;
+               c.next = 0;
+               ok = rjpeg_decode_rows(r, files[f].jpg, files[f].len,
+                     false, &rows, &rw, &rh);
+               check(!ok && !fail_row_alloc && c.next == 1 && !c.bad,
+                     "no completion callback for failed scratch allocation");
+               fail_row_alloc = false;
+               c.mode = 2;
+               c.next = 0;
+               n_before = allocs;
+               ok = rjpeg_decode_rows(r, files[f].jpg, files[f].len,
+                     false, &rows, &rw, &rh);
+               check(ok && !c.bad && c.next == h && allocs == n_before + 1
+                     && !memcmp(c.img, want, (size_t)4 * w * h),
+                     "retry allocates just one reusable fallback row");
+            }
+#endif
+            /* Refused: nothing written, the decoder still good */
+            if (pass == 0 && mode == 0)
+            {
+               c.refuse = 1;
+               c.next   = 0;
+               ok = rjpeg_decode_rows(r, files[f].jpg, files[f].len,
+                     rgba != 0, &rows, &rw, &rh);
+               sprintf(msg, "%s refused by size(): no row", files[f].name);
+               check(!ok && c.next == 0 && rw == w && rh == h, msg);
+            }
+
+            for (y = 0; y < h; y++)
+               free(c.dst[y]);
+            free(c.dst);
+            free(c.img);
+            free(want);
+         }
+      }
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+      (void)before;
+#endif
+   }
+
+   /* Broken files fail cleanly and leave the decoder usable */
+   {
+      struct rows_ctx c;
+      struct rjpeg_rows rows = cb;
+      unsigned w = 0, h = 0, n;
+      memset(&c, 0, sizeof(c));
+      c.mode    = 1;
+      c.refuse  = 0;
+      rows.size = NULL;
+      rows.row  = NULL;
+      rows.done = NULL;
+      rows.user = &c;
+      check(!rjpeg_decode_rows(r, rjpeg_bad_dc_baseline,
+            sizeof(rjpeg_bad_dc_baseline), true, &rows, &w, &h),
+            "a broken file is refused");
+      for (n = 1; n < sizeof(rows_420); n += 37)
+         rjpeg_decode_rows(r, rows_420, n, true, &rows, &w, &h);
+      check(rjpeg_decode_rows(r, rows_420, sizeof(rows_420), true, &rows,
+            &w, &h) && w == 37 && h == 29,
+            "the decoder decodes after broken and cut files");
+   }
+
+   rjpeg_free(r);
+}
+
+/* rjpeg_set_rows: the stepped decode, over a whole file and over a
+ * prefix that grows, gives every row in order and no image; refused by
+ * size(), it makes the image as it would have, and gives no row */
+static int set_rows_decode(const unsigned char *jpg, size_t len, bool rgba,
+      size_t chunk, unsigned cap, const struct rjpeg_rows *rows, uint8_t **image,
+      unsigned *w, unsigned *h)
+{
+   rjpeg_t *r     = rjpeg_alloc();
+   size_t   avail = chunk && chunk < len ? chunk : len;
+   int      ret   = IMAGE_PROCESS_ERROR;
+   void    *data  = NULL;
+
+   *image = NULL;
+   if (!r || !rjpeg_set_buf_ptr(r, (void*)jpg, len))
+   {
+      rjpeg_free(r);
+      return ret;
+   }
+   rjpeg_set_out_rgba(r, rgba);
+   if (chunk)
+   {
+      rjpeg_set_avail(r, avail);
+      while (!rjpeg_header_ready(jpg, avail) && avail < len)
+      {
+         avail = avail + chunk < len ? avail + chunk : len;
+         rjpeg_set_avail(r, avail);
+      }
+   }
+   rjpeg_set_thumbnail_cap(r, cap);
+   rjpeg_set_rows(r, rows);
+   if (rjpeg_start(r))
+   {
+      for (;;)
+      {
+         while (rjpeg_iterate_image(r)) { }
+         if (!rjpeg_need_more(r) || avail >= len)
+            break;
+         avail = avail + chunk < len ? avail + chunk : len;
+         rjpeg_set_avail(r, avail);
+      }
+      do
+      {
+         ret = rjpeg_process_image(r, &data, len, w, h, rgba);
+      } while (ret == IMAGE_PROCESS_NEXT);
+   }
+   *image = (uint8_t*)data;
+   rjpeg_free(r);
+   return ret;
+}
+
+static void test_thumbnail(void)
+{
+   unsigned w = 0, h = 0, d;
+   int ok;
+   decode_whole(rows_prog, sizeof(rows_prog), 0, &w, &h, &ok);
+   check(ok, "progressive thumbnail reference");
+   for (d = 2; d <= 8; d *= 2)
+   {
+      unsigned cap = (w > h ? w : h) / d;
+      unsigned aw = 0, ah = 0, bw = 0, bh = 0;
+      uint8_t *a = NULL, *b = NULL;
+      int whole, prefix;
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+      largest_calloc = 0;
+#endif
+      whole = set_rows_decode(rows_prog, sizeof(rows_prog), true,
+            0, cap, NULL, &a, &aw, &ah);
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+      /* 37x29, 4:2:0: 20 visible luma blocks and six per chroma
+       * plane. At half scale each uses 16 values and 3 mask words.
+       * Include the aligned sample planes and line buffers. */
+      if (d == 2)
+         check(largest_calloc <= 2016, "compact half-scale progressive arena");
+#endif
+      prefix = set_rows_decode(rows_prog, sizeof(rows_prog), true,
+            1, cap, NULL, &b, &bw, &bh);
+      check(whole == IMAGE_PROCESS_END && prefix == IMAGE_PROCESS_END
+            && a && b && aw == (w+d-1)/d && ah == (h+d-1)/d
+            && aw == bw && ah == bh && !memcmp(a, b, (size_t)aw*ah*4),
+            "compact refinement agrees across one-byte refills");
+      free(a);
+      free(b);
+   }
+}
+
+static void test_set_rows(void)
+{
+   static const struct
+   {
+      const unsigned char *jpg;
+      size_t               len;
+      const char          *name;
+   } files[] = {
+      { rows_420,  sizeof(rows_420),  "4:2:0" },
+      { rows_422,  sizeof(rows_422),  "4:2:2" },
+      { rows_444,  sizeof(rows_444),  "4:4:4" },
+      { rows_gray, sizeof(rows_gray), "grayscale" },
+      { rows_prog, sizeof(rows_prog), "progressive" },
+      { rows_cmyk, sizeof(rows_cmyk), "CMYK" },
+      { rjpeg_valid, sizeof(rjpeg_valid), "reference" },
+      { rjpeg_tiny_progressive, sizeof(rjpeg_tiny_progressive), "tiny progressive" }
+   };
+   static const size_t chunks[] = { 0, 23 };
+   unsigned f, k;
+   int rgba, refuse;
+
+   printf("set_rows\n");
+
+   for (f = 0; f < sizeof(files) / sizeof(files[0]); f++)
+      for (rgba = 0; rgba < 2; rgba++)
+         for (k = 0; k < 2; k++)
+            for (refuse = 0; refuse < 2; refuse++)
+            {
+               unsigned w = 0, h = 0, rw = 0, rh = 0, y;
+               uint8_t *want = image_of(files[f].jpg, files[f].len,
+                     rgba != 0, &w, &h);
+               uint8_t *got  = NULL;
+               struct rows_ctx   c;
+               struct rjpeg_rows rows;
+               char msg[160];
+               int  ret;
+
+               if (!want)
+                  continue;
+               memset(&c, 0, sizeof(c));
+               c.w      = w;
+               c.h      = h;
+               c.mode   = 2;
+               c.refuse = refuse;
+               c.img    = (uint8_t*)calloc((size_t)4 * w, h);
+               c.dst    = (uint8_t**)calloc(h, sizeof(*c.dst));
+               for (y = 0; y < h; y++)
+                  c.dst[y] = (uint8_t*)malloc((size_t)4 * w);
+               rows.size = rows_size;
+               rows.row  = rows_row;
+               rows.done = rows_done;
+               rows.user = &c;
+
+#ifdef RJPEG_TEST_COUNT_ALLOCS
+               if (!refuse && h > 1)
+               {
+                  c.mode = 3;
+                  ret = set_rows_decode(files[f].jpg, files[f].len, rgba != 0,
+                        chunks[k], 0, &rows, &got, &rw, &rh);
+                  check(ret == IMAGE_PROCESS_ERROR && !got && !fail_row_alloc
+                        && !c.bad && c.next == 1, "failed row is not replayed");
+                  fail_row_alloc = false;
+                  c.next = 0;
+                  c.mode = 2;
+               }
+#endif
+               ret = set_rows_decode(files[f].jpg, files[f].len, rgba != 0,
+                     chunks[k], 0, &rows, &got, &rw, &rh);
+               sprintf(msg, "%s, %s, %s, set_rows%s", files[f].name,
+                     rgba ? "RGBA" : "BGRA",
+                     chunks[k] ? "prefix" : "whole",
+                     refuse ? " refused: the image, no row"
+                            : ": every row, no image");
+               if (refuse)
+                  check(ret == IMAGE_PROCESS_END && got && c.next == 0
+                        && rw == w && rh == h
+                        && !memcmp(got, want, (size_t)4 * w * h), msg);
+               else
+                  check(ret == IMAGE_PROCESS_END && !got && !c.bad
+                        && c.next == h
+                        && !memcmp(c.img, want, (size_t)4 * w * h), msg);
+
+               free(got);
+               for (y = 0; y < h; y++)
+                  free(c.dst[y]);
+               free(c.dst);
+               free(c.img);
+               free(want);
+            }
+}
+
+int main(void)
+{
+   test_sync_matches_iterative();
+   test_prefix_matches_whole();
+   test_frontier_sweep();
+   test_gray_sampling();
+   test_bad_dc_category(rjpeg_bad_dc_baseline,
+         sizeof(rjpeg_bad_dc_baseline), "bad_dc_category_baseline");
+   test_bad_dc_category(rjpeg_bad_dc_progressive,
+         sizeof(rjpeg_bad_dc_progressive), "bad_dc_category_progressive");
+   test_truncation_never_faults();
+   test_undefined_tables();
+   test_unscanned_coefficients();
+   test_rows_match_image();
+   test_thumbnail();
+   test_set_rows();
+
+   if (failures)
+      printf("\n%d check(s) failed\n", failures);
+   else
+      printf("\nall checks passed\n");
+   return failures ? 1 : 0;
+}

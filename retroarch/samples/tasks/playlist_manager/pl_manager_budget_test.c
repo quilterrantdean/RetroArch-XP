@@ -1,0 +1,633 @@
+/* Oracle for the playlist manager tasks' load phase
+ * (tasks/task_playlist_manager.c), compiled from the shipping
+ * translation unit against the real task queue and the real shared
+ * per-frame I/O window.
+ *
+ * Both handlers were already per-entry state machines - one playlist
+ * entry per invocation - with one exception: PL_MANAGER_BEGIN read
+ * the whole playlist in a single blocking playlist_init().  For a
+ * large collection that is tens of milliseconds of JSON in one
+ * handler call, and with Threaded Tasks off that call runs on the
+ * thread driving the frame loop, while the progress bar the user is
+ * watching cannot repaint.  The load now runs through the resumable
+ * parse under the shared window.
+ *
+ * What these lanes pin:
+ *
+ *   completeness - the task still sees the whole playlist: the
+ *                  entry count it iterates over matches the file,
+ *                  whatever the pacing does.
+ *   pacing       - with a clock that exhausts the window quickly,
+ *                  the load spreads over several invocations instead
+ *                  of landing in one.
+ *   progress     - a window that is already exhausted still makes
+ *                  progress, so the load cannot stall.
+ *   cancel       - cancelling while the playlist is still being read
+ *                  releases the in-flight parse (LSan is the
+ *                  assertion here).
+ *
+ * Time is a virtual clock advancing a fixed step per observation, so
+ * the pacing assertions are exact rather than dependent on the speed
+ * of the machine running them.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <boolean.h>
+#include <features/features_cpu.h>
+#include <queues/task_queue.h>
+#include <string/stdstring.h>
+
+#include "../../../playlist.h"
+#include "../../../msg_hash.h"
+#include "../../../retroarch.h"
+#include "../../../menu/menu_driver.h"
+#include "../../../tasks/tasks_internal.h"
+
+static unsigned failures = 0;
+
+#define CHECK(cond, ...) \
+   do { \
+      if (!(cond)) \
+      { \
+         fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+         fprintf(stderr, __VA_ARGS__); \
+         fprintf(stderr, "\n"); \
+         failures++; \
+      } \
+   } while (0)
+
+/* ------------------------------------------------------------------ */
+/* Virtual clock                                                       */
+/* ------------------------------------------------------------------ */
+
+static retro_time_t clock_now;
+static retro_time_t clock_step;
+
+retro_time_t cpu_features_get_time_usec(void)
+{
+   clock_now += clock_step;
+   return clock_now;
+}
+
+uint64_t cpu_features_get(void) { return 0; }
+unsigned cpu_features_get_core_amount(void) { return 1; }
+
+/* NBIO_XFER_TICK_USEC is 4000; a third of it per observation
+ * exhausts the window after a couple of budget checks. */
+#define VIRTUAL_CLOCK_STEP 1500
+
+/* ------------------------------------------------------------------ */
+/* Stubs                                                               */
+/* ------------------------------------------------------------------ */
+
+bool core_info_find(const char *core_path, core_info_t **core_info)
+{
+   if (core_info)
+      *core_info = NULL;
+   return false;
+}
+
+bool core_info_core_file_id_is_equal(const char *a, const char *b)
+{
+   return false;
+}
+
+bool play_feature_delivery_enabled(void)
+{
+   return false;
+}
+
+void frontend_driver_attach_console(void) { }
+void frontend_driver_detach_console(void) { }
+
+const char *msg_hash_to_str(enum msg_hash_enums msg)
+{
+   return "";
+}
+
+void runloop_msg_queue_push(const char *msg, size_t len,
+      unsigned prio, unsigned duration, bool flush,
+      char *title, enum message_queue_icon icon,
+      enum message_queue_category category)
+{
+}
+
+void ui_companion_driver_notify_refresh(void) { }
+
+bool menu_driver_ctl(enum rarch_menu_ctl_state state, void *data)
+{
+   return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Fixture                                                             */
+/* ------------------------------------------------------------------ */
+
+static char fixture_dir[256];
+
+static bool write_playlist(const char *path, unsigned entries)
+{
+   unsigned i;
+   FILE *f = fopen(path, "wb");
+   if (!f)
+      return false;
+
+   fprintf(f, "{\n  \"version\": \"1.5\",\n  \"items\": [\n");
+   for (i = 0; i < entries; i++)
+      fprintf(f,
+            "    { \"path\": \"%s/game%05u.bin\", \"label\": \"Game %05u\","
+            " \"core_path\": \"DETECT\", \"core_name\": \"DETECT\","
+            " \"crc32\": \"00000000|crc\", \"db_name\": \"Test.lpl\" }%s\n",
+            fixture_dir, i, i, (i + 1 < entries) ? "," : "");
+   fprintf(f, "  ]\n}\n");
+   fclose(f);
+   return true;
+}
+
+/* The content files the validate pass checks for; without them the
+ * task deletes entries, which is a different behaviour to measure. */
+static bool write_content_files(unsigned entries)
+{
+   unsigned i;
+   for (i = 0; i < entries; i++)
+   {
+      char path[512];
+      FILE *f;
+      snprintf(path, sizeof(path), "%s/game%05u.bin", fixture_dir, i);
+      if (!(f = fopen(path, "wb")))
+         return false;
+      fputc(0, f);
+      fclose(f);
+   }
+   return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Driving the task                                                    */
+/* ------------------------------------------------------------------ */
+
+static bool any_finder(retro_task_t *task, void *userdata)
+{
+   return true;
+}
+
+static bool queue_busy(void)
+{
+   task_finder_data_t find_data;
+   find_data.func     = any_finder;
+   find_data.userdata = NULL;
+   return task_queue_find(&find_data);
+}
+
+static void config_for(playlist_config_t *config, const char *path)
+{
+   memset(config, 0, sizeof(*config));
+   config->capacity            = 8192;
+   config->old_format          = false;
+   config->compress            = false;
+   config->fuzzy_archive_match = false;
+   config->autofix_paths       = false;
+   playlist_config_set_path(config, path);
+}
+
+/* Runs a clean-playlist task to completion, returning the number of
+ * handler invocations it took. */
+static unsigned run_clean(unsigned entries, retro_time_t step,
+      bool cancel_early)
+{
+   char path[512];
+   playlist_config_t config;
+   unsigned ticks = 0;
+
+   snprintf(path, sizeof(path), "%s/test.lpl", fixture_dir);
+   if (!write_playlist(path, entries))
+   {
+      CHECK(false, "fixture write failed");
+      return 0;
+    }
+
+   task_queue_init(false, NULL);
+
+   clock_now  = 0;
+   clock_step = step;
+
+   config_for(&config, path);
+
+   if (!task_push_pl_manager_clean_playlist(&config))
+   {
+      CHECK(false, "task push failed");
+      task_queue_deinit();
+      return 0;
+   }
+
+   while (queue_busy() && ticks < 100000)
+   {
+      task_queue_check();
+      ticks++;
+
+      /* Abandon the task while the playlist is still being read.
+       *
+       * task_queue_reset() only FLAGS the task cancelled; the queue
+       * still has to retire it for its cleanup to run, and the
+       * unthreaded deinit does not drain.  Simply stopping here
+       * would leave the task - and everything it owns - reachable
+       * from the queue's own list, where LeakSanitizer cannot see a
+       * leak at all.  So keep pumping until the queue is empty and
+       * the cleanup has actually run. */
+      if (cancel_early && ticks == 2)
+      {
+         task_queue_reset();
+         cancel_early = false;
+      }
+   }
+
+   task_queue_deinit();
+   return ticks;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lanes                                                               */
+/* ------------------------------------------------------------------ */
+
+/* The playlist the task rewrites is the observable: after a clean
+ * run over content that all exists, every entry must survive. */
+static unsigned surviving_entries(void)
+{
+   char path[512];
+   playlist_config_t config;
+   playlist_t *pl;
+   unsigned n;
+
+   snprintf(path, sizeof(path), "%s/test.lpl", fixture_dir);
+   config_for(&config, path);
+   if (!(pl = playlist_init(&config)))
+      return 0;
+   n = (unsigned)playlist_size(pl);
+   playlist_free(pl);
+   return n;
+}
+
+static void lane_completeness(void)
+{
+   unsigned had = failures;
+
+   /* Step 0: the window never expires, so the load runs unpaced. */
+   run_clean(64, 0, false);
+   CHECK(surviving_entries() == 64,
+         "unpaced run left %u entries, wanted 64",
+         surviving_entries());
+
+   if (failures == had)
+      fprintf(stderr, "[pass] completeness lane\n");
+}
+
+static void lane_pacing(void)
+{
+   unsigned had = failures;
+   unsigned unpaced, paced;
+
+   /* A playlist large enough that reading it is a measurable share
+    * of the task.  Unpaced, the window never closes, so the load and
+    * every per-entry pass each finish in one invocation; paced, all
+    * of them are spread over many, which is the thing under test.
+    *
+    * The entries deliberately point at content that does not exist,
+    * so both runs delete them identically; this lane measures how
+    * the load is spread, not what the clean pass decides. */
+   unpaced = run_clean(3000, 0, false);
+   paced   = run_clean(3000, VIRTUAL_CLOCK_STEP, false);
+
+   CHECK(paced > unpaced,
+         "pacing did not spread the load: %u ticks paced vs %u "
+         "unpaced", paced, unpaced);
+
+   if (failures == had)
+      fprintf(stderr, "[pass] pacing lane (%u paced vs %u unpaced)\n",
+            paced, unpaced);
+}
+
+static void lane_exhausted_window_progresses(void)
+{
+   unsigned had = failures;
+   unsigned ticks;
+
+   /* A step larger than the whole window: every budget check fails
+    * immediately, so only the guaranteed work per invocation is
+    * done.  The task must still finish. */
+   ticks = run_clean(32, 100000, false);
+
+   CHECK(ticks > 0 && ticks < 100000, "task did not terminate");
+   CHECK(surviving_entries() == 32,
+         "exhausted-window run left %u entries, wanted 32",
+         surviving_entries());
+
+   if (failures == had)
+      fprintf(stderr, "[pass] exhausted-window lane (%u ticks)\n",
+            ticks);
+}
+
+static void lane_cancel_during_parse(void)
+{
+   unsigned had = failures;
+
+   /* Cancelled two invocations in, with the playlist still being
+    * read: the in-flight parse and everything it has built must be
+    * released.  LSan is the assertion. */
+   run_clean(4096, VIRTUAL_CLOCK_STEP, true);
+
+   if (failures == had)
+      fprintf(stderr, "[pass] cancel-during-parse lane\n");
+}
+
+/* A clean that changed the cached playlist hands its own playlist over
+ * as the cache instead of the file being read back; one that changed
+ * nothing leaves the cache alone. */
+static void lane_adopt(void)
+{
+   char path[512];
+   playlist_config_t config;
+   playlist_t *cached;
+   struct playlist_entry update;
+   const struct playlist_entry *entry = NULL;
+   unsigned ticks                     = 0;
+   unsigned had                       = failures;
+
+   snprintf(path, sizeof(path), "%s/test.lpl", fixture_dir);
+   /* Content exists for the first 64: the clean deletes 16 and writes */
+   if (!write_playlist(path, 80))
+   {
+      CHECK(false, "fixture write failed");
+      return;
+   }
+   task_queue_init(false, NULL);
+   clock_now  = 0;
+   clock_step = 0;
+   config_for(&config, path);
+   CHECK(playlist_init_cached(&config), "adopt: the playlist is cached");
+   CHECK(task_push_pl_manager_clean_playlist(&config), "adopt: push");
+   while (queue_busy() && ticks++ < 100000)
+      task_queue_check();
+   cached = playlist_get_cached();
+   CHECK(cached && playlist_size(cached) == 64,
+         "adopt: the cache holds the cleaned playlist (%u entries)",
+         cached ? (unsigned)playlist_size(cached) : 0);
+   CHECK(cached && !playlist_is_modified(cached),
+         "adopt: the cache holds what the file does");
+   CHECK(surviving_entries() == 64, "adopt: the file was cleaned");
+   /* Its size stamp is the file it wrote, so asking again keeps it */
+   CHECK(playlist_init_cached(&config) && playlist_get_cached() == cached,
+         "adopt: the adopted cache is reused");
+
+   /* Nothing to clean: the cache is not replaced by a read of the file,
+    * so a change made to it in memory is still there */
+   memset(&update, 0, sizeof(update));
+   update.label = (char*)"in memory only";
+   playlist_update(cached, 0, &update);
+   CHECK(task_push_pl_manager_clean_playlist(&config), "adopt: push again");
+   ticks = 0;
+   while (queue_busy() && ticks++ < 100000)
+      task_queue_check();
+   CHECK(playlist_get_cached() == cached,
+         "adopt: a clean that changed nothing leaves the cache");
+   playlist_get_index(playlist_get_cached(), 0, &entry);
+   CHECK(entry && string_is_equal(entry->label, "in memory only"),
+         "adopt: nothing was read back");
+   playlist_free_cached();
+   task_queue_deinit();
+   if (failures == had)
+      fprintf(stderr, "[pass] adopt lane\n");
+}
+
+/* The duplicates pass finds through a hash what comparing every pair
+ * found: the same entries, the same order left. Content paths repeat,
+ * differ only in case (same hash, not equal here), sit bare or inside
+ * archives (the fuzzy match) and pair with different cores. */
+static bool dup_budget_flip;
+static bool dup_budget(void *ud)
+{
+   (void)ud;
+   dup_budget_flip = !dup_budget_flip;
+   return dup_budget_flip;
+}
+
+static void write_dup_playlist(const char *path, unsigned seed,
+      unsigned entries)
+{
+   static const char *cores[] = { "DETECT", "/c/a_libretro.so",
+      "/c/b_libretro.so", "" };
+   unsigned i;
+   uint32_t x = seed * 2654435761u + 1;
+   FILE *f    = fopen(path, "wb");
+   if (!f)
+      return;
+   fprintf(f, "{\n  \"version\": \"1.5\",\n  \"items\": [\n");
+   for (i = 0; i < entries; i++)
+   {
+      char content[128];
+      unsigned kind, n;
+      x    = x * 1664525u + 1013904223u;
+      kind = (x >> 24) % 5;
+      n    = (x >> 8) % 12;
+      switch (kind)
+      {
+         case 0:  snprintf(content, sizeof(content), "/r/g%u.nes", n); break;
+         case 1:  snprintf(content, sizeof(content), "/r/G%u.NES", n); break;
+         case 2:  snprintf(content, sizeof(content), "/r/a%u.zip", n % 4); break;
+         case 3:  snprintf(content, sizeof(content), "/r/a%u.zip#x%u.nes",
+                        n % 4, n % 3); break;
+         default: snprintf(content, sizeof(content), "/r/h%u.nes", i); break;
+      }
+      fprintf(f,
+            "    { \"path\": \"%s\", \"label\": \"e%u\", \"core_path\": \"%s\","
+            " \"core_name\": \"c\", \"crc32\": \"\", \"db_name\": \"\" }%s\n",
+            content, i, cores[(x >> 4) % 4],
+            (i + 1 < entries) ? "," : "");
+   }
+   fprintf(f, "  ]\n}\n");
+   fclose(f);
+}
+
+static void lane_duplicates(void)
+{
+   char path[512];
+   playlist_config_t config;
+   unsigned seed, fuzzy;
+   unsigned had = failures;
+
+   snprintf(path, sizeof(path), "%s/dup.lpl", fixture_dir);
+   for (fuzzy = 0; fuzzy < 2; fuzzy++)
+   for (seed = 1; seed <= 8; seed++)
+   {
+      size_t i, removed = 0;
+      playlist_t *ref, *got;
+      uint8_t *marks;
+      playlist_dup_scan_t *scan;
+      unsigned calls = 0;
+
+      write_dup_playlist(path, seed, 400);
+      config_for(&config, path);
+      config.fuzzy_archive_match = fuzzy != 0;
+      ref = playlist_init(&config);
+      got = playlist_init(&config);
+      if (!ref || !got)
+      {
+         CHECK(false, "duplicates: load");
+         playlist_free(ref);
+         playlist_free(got);
+         return;
+      }
+
+      /* What the pass did before: front to back, one at a time */
+      i = 0;
+      while (i + 1 < playlist_size(ref))
+      {
+         size_t j;
+         bool deleted = false;
+         for (j = i + 1; j < playlist_size(ref); j++)
+            if (playlist_index_entries_are_equal(ref, i, j))
+            {
+               playlist_delete_index(ref, i);
+               deleted = true;
+               removed++;
+               break;
+            }
+         if (!deleted)
+            i++;
+      }
+
+      marks = (uint8_t*)calloc(playlist_size(got), 1);
+      scan  = playlist_dup_scan_new(got);
+      while (!playlist_dup_scan_step(scan, got, marks, dup_budget, NULL))
+         calls++;
+      playlist_dup_scan_free(scan);
+      playlist_delete_marked(got, marks);
+      free(marks);
+
+      CHECK(removed > 0 && calls > 1,
+            "duplicates: seed %u found %u, in %u calls", seed,
+            (unsigned)removed, calls);
+      CHECK(playlist_size(got) == playlist_size(ref),
+            "duplicates: seed %u fuzzy %u: %u left, wanted %u", seed, fuzzy,
+            (unsigned)playlist_size(got), (unsigned)playlist_size(ref));
+      for (i = 0; i < playlist_size(ref) && i < playlist_size(got); i++)
+      {
+         const struct playlist_entry *a = NULL;
+         const struct playlist_entry *b = NULL;
+         playlist_get_index(ref, i, &a);
+         playlist_get_index(got, i, &b);
+         if (!a || !b || !string_is_equal(a->label, b->label))
+         {
+            CHECK(false, "duplicates: seed %u fuzzy %u: entry %u is %s, "
+                  "wanted %s", seed, fuzzy, (unsigned)i,
+                  b ? b->label : "-", a ? a->label : "-");
+            break;
+         }
+      }
+      playlist_free(ref);
+      playlist_free(got);
+   }
+   if (failures == had)
+      fprintf(stderr, "[pass] duplicates lane\n");
+}
+
+/* Reset Cores goes through the entries in batches: every entry ends up
+ * DETECT, the window paced or not. */
+static void lane_reset_cores(void)
+{
+   char path[512];
+   playlist_config_t config;
+   unsigned pass;
+   unsigned had = failures;
+
+   snprintf(path, sizeof(path), "%s/reset.lpl", fixture_dir);
+   for (pass = 0; pass < 2; pass++)
+   {
+      unsigned i, ticks = 0, detect = 0;
+      playlist_t *pl;
+      FILE *f = fopen(path, "wb");
+      if (!f)
+      {
+         CHECK(false, "reset cores: fixture");
+         return;
+      }
+      fprintf(f, "{\n  \"version\": \"1.5\",\n  \"items\": [\n");
+      for (i = 0; i < 500; i++)
+         fprintf(f, "    { \"path\": \"/r/g%u.nes\", \"label\": \"G%u\","
+               " \"core_path\": \"/c/x_libretro.so\", \"core_name\": \"X\","
+               " \"crc32\": \"\", \"db_name\": \"\" }%s\n",
+               i, i, (i + 1 < 500) ? "," : "");
+      fprintf(f, "  ]\n}\n");
+      fclose(f);
+      task_queue_init(false, NULL);
+      /* A fresh window: the shared one started at whatever time the
+       * earlier lanes' clocks had reached, so jump past all of them
+       * (this lane runs last) */
+      clock_now += (retro_time_t)1 << 40;
+      clock_step = pass ? VIRTUAL_CLOCK_STEP : 0;
+      config_for(&config, path);
+      CHECK(task_push_pl_manager_reset_cores(&config), "reset cores: push");
+      while (queue_busy() && ticks++ < 100000)
+         task_queue_check();
+      task_queue_deinit();
+      if ((pl = playlist_init(&config)))
+      {
+         for (i = 0; i < playlist_size(pl); i++)
+         {
+            const struct playlist_entry *e = NULL;
+            playlist_get_index(pl, i, &e);
+            if (e && string_is_equal(e->core_path, "DETECT"))
+               detect++;
+         }
+         playlist_free(pl);
+      }
+      CHECK(detect == 500, "reset cores: %u of 500 reset (%s)", detect,
+            pass ? "paced" : "unpaced");
+      CHECK(pass ? ticks > 3 : ticks < 10,
+            "reset cores: %u steps (%s)", ticks, pass ? "paced" : "unpaced");
+   }
+   if (failures == had)
+      fprintf(stderr, "[pass] reset cores lane\n");
+}
+
+int main(void)
+{
+   char cmd[600];
+
+   snprintf(fixture_dir, sizeof(fixture_dir),
+         "/tmp/plmanager_fixture_%ld", (long)getpid());
+   snprintf(cmd, sizeof(cmd), "mkdir -p %s", fixture_dir);
+   if (system(cmd) != 0)
+   {
+      fprintf(stderr, "fixture mkdir failed\n");
+      return 1;
+   }
+   if (!write_content_files(64))
+   {
+      fprintf(stderr, "content fixture write failed\n");
+      return 1;
+   }
+
+   lane_completeness();
+   lane_pacing();
+   lane_exhausted_window_progresses();
+   lane_cancel_during_parse();
+   lane_adopt();
+   lane_duplicates();
+   lane_reset_cores();
+
+   snprintf(cmd, sizeof(cmd), "rm -rf %s", fixture_dir);
+   if (system(cmd) != 0) { }
+
+   if (failures)
+   {
+      fprintf(stderr, "FAIL pl_manager_budget_test: %u failures\n",
+            failures);
+      return 1;
+   }
+   fprintf(stderr, "PASS pl_manager_budget_test\n");
+   return 0;
+}

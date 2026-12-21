@@ -1,0 +1,713 @@
+/*  RetroArch - A frontend for libretro.
+ *  Copyright (C) 2010-2014 - Hans-Kristian Arntzen
+ *  Copyright (C) 2011-2017 - Daniel De Matteis
+ *  Copyright (C) 2016-2019 - Brad Parker
+ *
+ *  RetroArch is free software: you can redistribute it and/or modify it under the terms
+ *  of the GNU General Public License as published by the Free Software Found-
+ *  ation, either version 3 of the License, or (at your option) any later version.
+ *
+ *  RetroArch is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ *  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ *  PURPOSE.  See the GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along with RetroArch.
+ *  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <android/native_window.h>
+#include <sys/system_properties.h>
+
+#include <compat/strl.h>
+
+#include "../../verbosity.h"
+#include "../video_display_server.h"
+#include "../video_driver.h"
+#include "../../frontend/drivers/platform_unix.h"
+#include "edid_sysfs.h"
+
+/* Java owns the snapshot. The JNI elements are valid until release. */
+struct android_display_modes
+{
+   jintArray array;
+   jint *words;
+   unsigned count;
+};
+
+/* The display's peak luminance, as Android reports it (API 24's
+ * HdrCapabilities); 0 where it reports none. */
+static void* android_display_server_init(void)
+{
+   jfloat peak = 0.0f;
+   JNIEnv *env = jni_thread_getenv();
+   if (env && g_android && g_android->getHdrMaxLuminance)
+      CALL_FLOAT_METHOD(env, peak,
+            g_android->activity->clazz, g_android->getHdrMaxLuminance);
+   if (peak > 0.0f)
+   {
+      video_driver_set_display_peak_nits((float)peak);
+      RARCH_LOG("[Android] Display peak luminance: %.0f nits (from Android).\n",
+            (float)peak);
+   }
+   return NULL;
+}
+static void android_display_server_destroy(void *data) { }
+static bool android_display_server_set_window_opacity(void *data, unsigned opacity) { return true; }
+static bool android_display_server_set_window_progress(void *data, int progress, bool finished) { return true; }
+static uint32_t android_display_server_get_flags(void *data) { return 0; }
+
+static void android_display_server_set_screen_orientation(void *data,
+      enum rotation rotation)
+{
+   JNIEnv *env = jni_thread_getenv();
+
+   if (!env || !g_android)
+      return;
+
+   if (g_android->setScreenOrientation)
+      CALL_VOID_METHOD_PARAM(env, g_android->activity->clazz,
+            g_android->setScreenOrientation, rotation);
+}
+
+/* The rate the screen is actually running at.
+ *
+ * Reported by the Activity rather than derived from the video driver:
+ * Android switches display mode underneath the app - for refresh rate
+ * switching, battery saver, or an app-requested preferredRefreshRate
+ * such as the one set in RetroActivityFuture - and only the platform
+ * knows the mode currently in effect.  Read live for the same reason:
+ * a cached value would go stale the moment the system switched.
+ *
+ * Returns 0 when it cannot be determined, which is what the caller
+ * already treats as "unknown". */
+static float android_display_server_get_refresh_rate(void *data)
+{
+   jfloat refresh_rate = 0.0f;
+   JNIEnv *env         = jni_thread_getenv();
+
+   if (!env || !g_android)
+      return 0.0f;
+
+   if (g_android->getRefreshRate)
+      CALL_FLOAT_METHOD(env, refresh_rate,
+            g_android->activity->clazz, g_android->getRefreshRate);
+
+   return (float)refresh_rate;
+}
+
+/* What was last asked for, so it can be asserted again on a new
+ * window.
+ *
+ * Both halves of a mode change are window state and neither survives
+ * the app going to the background: the window is torn down and a new
+ * ANativeWindow arrives on resume, taking the frame rate with it,
+ * and the framework re-evaluates the mode for the new window. */
+static int   android_last_mode_id  = 0;
+static float android_last_mode_hz  = 0.0f;
+
+static bool android_display_modes_acquire(JNIEnv *env,
+      struct android_display_modes *modes)
+{
+   jsize len;
+
+   if (!env || !g_android || !g_android->getDisplayModeSnapshot)
+      return false;
+
+   CALL_OBJ_METHOD(env, modes->array, g_android->activity->clazz,
+         g_android->getDisplayModeSnapshot);
+   if (!modes->array)
+      return false;
+
+   len = (*env)->GetArrayLength(env, modes->array);
+   if (len >= 4 && (len - 1) % 3 == 0)
+   {
+      modes->count = (unsigned)(len - 1) / 3;
+      modes->words = (*env)->GetIntArrayElements(env, modes->array, NULL);
+      if (modes->words)
+         return true;
+      JNI_EXCEPTION(env);
+   }
+   (*env)->DeleteLocalRef(env, modes->array);
+   return false;
+}
+
+static void android_display_modes_release(JNIEnv *env,
+      struct android_display_modes *modes)
+{
+   (*env)->ReleaseIntArrayElements(env, modes->array, modes->words, JNI_ABORT);
+   (*env)->DeleteLocalRef(env, modes->array);
+}
+
+/* Current id, then {id, VIDEO_SCALE_PACK, millihertz} for each mode. */
+static const jint *android_display_mode_at(
+      const struct android_display_modes *modes, unsigned index)
+{
+   return modes->words + 1 + index * 3;
+}
+
+static unsigned android_display_current_index(
+      const struct android_display_modes *modes)
+{
+   unsigned i;
+   for (i = 0; i < modes->count; i++)
+      if (modes->count == 1 || android_display_mode_at(modes, i)[0] == modes->words[0])
+         break;
+   return i;
+}
+
+/* Only the resolution list caller needs storage beyond this call. */
+static void *android_display_server_get_resolution_list(
+      void *data, unsigned *len)
+{
+   struct android_display_modes modes;
+   struct video_display_config *conf;
+   JNIEnv *env = jni_thread_getenv();
+   unsigned count;
+   unsigned i;
+
+   if (len)
+      *len = 0;
+   if (!android_display_modes_acquire(env, &modes))
+      return NULL;
+
+   count = modes.count;
+   if (!(conf = (struct video_display_config*)calloc(count, sizeof(*conf))))
+   {
+      android_display_modes_release(env, &modes);
+      return NULL;
+   }
+
+   for (i = 0; i < count; i++)
+   {
+      const jint *mode = android_display_mode_at(&modes, i);
+      conf[i].dims              = (unsigned)mode[1];
+      conf[i].bpp               = 32;
+      conf[i].refreshrate       = (unsigned)((mode[2] + 500) / 1000);
+      conf[i].refreshrate_float = (float)mode[2] / 1000.0f;
+      conf[i].idx               = (unsigned)mode[0];
+      conf[i].current           = count == 1 || mode[0] == modes.words[0];
+   }
+   android_display_modes_release(env, &modes);
+
+   if (len)
+      *len = count;
+
+   {
+      static bool logged_once = false;
+      if (!logged_once)
+      {
+         logged_once = true;
+         RARCH_LOG("[Android] Display reports %u mode(s); current is"
+               " %ux%u @ %.2f Hz.\n", count,
+               VIDEO_SCALE_W(conf[0].dims), VIDEO_SCALE_H(conf[0].dims), conf[0].refreshrate_float);
+      }
+   }
+
+   return conf;
+}
+
+/* Several modes may share a size. Keep the first on a rate tie. */
+static int android_display_match_mode(const struct android_display_modes *modes,
+      unsigned *dims, float hz)
+{
+   unsigned i;
+   int best_id      = -1;
+   float best_delta = 0.0f;
+
+   /* Rate-only requests use the current size. */
+   if (!VIDEO_SCALE_W(*dims) || !VIDEO_SCALE_H(*dims))
+   {
+      i = android_display_current_index(modes);
+      if (i < modes->count)
+         *dims = (unsigned)android_display_mode_at(modes, i)[1];
+   }
+
+   for (i = 0; i < modes->count; i++)
+   {
+      const jint *mode = android_display_mode_at(modes, i);
+      float delta;
+
+      if ((unsigned)mode[1] != *dims)
+         continue;
+      delta = (float)mode[2] / 1000.0f - hz;
+      if (delta < 0.0f)
+         delta = -delta;
+
+      if (best_id < 0 || delta < best_delta)
+      {
+         best_id    = mode[0];
+         best_delta = delta;
+      }
+   }
+   return best_id;
+}
+
+static bool android_display_server_request_mode(JNIEnv *env,
+      int best_id, unsigned dims, float hz)
+{
+   jboolean ok = JNI_FALSE;
+
+   if (best_id < 0)
+      return false;
+
+   CALL_BOOLEAN_METHOD_PARAM(env, ok, g_android->activity->clazz,
+         g_android->setDisplayModeId, (jint)best_id);
+
+   if (ok == JNI_TRUE)
+   {
+      android_last_mode_id = best_id;
+      android_last_mode_hz = hz;
+   }
+
+   /* Android treats a mode change as a REQUEST.  It can decline
+    * silently - most often for a mode whose resolution differs from
+    * the current one, which many devices will not switch for an
+    * ordinary app even though they list it.  Logging what was asked
+    * for, and what the display reports afterwards, is the difference
+    * between "it did not work" and knowing why. */
+   RARCH_LOG("[Android] Display mode %d requested for %ux%u @ %.2f Hz"
+         " (accepted: %s).\n",
+         best_id, VIDEO_SCALE_W(dims), VIDEO_SCALE_H(dims), hz, (ok == JNI_TRUE) ? "yes" : "no");
+
+   /* Tell SurfaceFlinger what this window wants, as well as asking
+    * the framework for the mode.
+    *
+    * They are separate mechanisms and both matter.  The mode request
+    * moves the DISPLAY; the frame rate on the window moves the vote
+    * SurfaceFlinger casts for OUR LAYER.  With no frame rate set the
+    * layer reports "Max (can\'t resolve refresh rate)" and the
+    * compositor picks for us - on this hardware, via Samsung\'s touch
+    * control, that pick is 60 Hz, which then holds the panel there
+    * whatever mode was requested.
+    *
+    * FIXED_SOURCE says the content really is produced at this rate,
+    * which is what a fixed-rate emulated system is, and is the
+    * compatibility value that permits a mode switch rather than
+    * asking the compositor to fit the content to whatever it is
+    * already doing.
+    *
+    * API 30.  Older devices simply do not have the call; the mode
+    * request alone is all there is there. */
+#if __ANDROID_API__ >= 30
+   if (ok == JNI_TRUE && android_app_window(g_android))
+   {
+      int fr = ANativeWindow_setFrameRate(android_app_window(g_android), hz,
+            ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+      RARCH_LOG("[Android] Window frame rate set to %.2f Hz (result:"
+            " %d).\n", hz, fr);
+   }
+#endif
+
+   /* Whether the panel actually moved is a separate question from
+    * whether the request was accepted: a device policy - Samsung's
+    * Game Optimizing Service pins apps it classifies as games to
+    * 60 fps, for instance - can hold the display where it is
+    * regardless.  Report what the display says afterwards so the two
+    * are distinguishable. */
+   if (ok == JNI_TRUE && g_android->getRefreshRate)
+   {
+      jfloat now = 0.0f;
+      CALL_FLOAT_METHOD(env, now, g_android->activity->clazz,
+            g_android->getRefreshRate);
+      RARCH_LOG("[Android] Display now reports %.2f Hz.\n", (float)now);
+   }
+
+   return (ok == JNI_TRUE);
+}
+
+static bool android_display_server_set_resolution(void *data,
+      unsigned dims, int int_hz, float hz,
+      int center, int monitor_index, int xoffset, int padjust)
+{
+   struct android_display_modes modes;
+   JNIEnv *env = jni_thread_getenv();
+   int best_id;
+
+   if (!g_android || !g_android->setDisplayModeId ||
+       !android_display_modes_acquire(env, &modes))
+      return false;
+
+   best_id = android_display_match_mode(&modes, &dims, hz);
+   android_display_modes_release(env, &modes);
+   return android_display_server_request_mode(env, best_id, dims, hz);
+}
+
+/* The mode currently in effect, for the "Screen Resolution" label.
+ *
+ * This is a separate callback from get_resolution_list, and the label
+ * reads only this one: with it unimplemented the menu shows N/A no
+ * matter how complete the list is, and never changes after a
+ * selection.
+ *
+ * The description carries the refresh rate, because a phone panel
+ * offers the same resolution at several rates and the resolution
+ * alone would not say which one is running. */
+static void android_display_server_get_video_output_size(void *data,
+      unsigned *dims, char *s, size_t len)
+{
+   struct android_display_modes modes;
+   JNIEnv *env = jni_thread_getenv();
+   unsigned i;
+
+   if (!env || !g_android)
+      return;
+
+   if (g_android->getCurrentDisplayInfo)
+   {
+      jlong info = (*env)->CallLongMethod(env, g_android->activity->clazz,
+            g_android->getCurrentDisplayInfo);
+      if ((*env)->ExceptionCheck(env))
+      {
+         (*env)->ExceptionDescribe(env);
+         (*env)->ExceptionClear(env);
+      }
+      else if (info)
+      {
+         /* Upper word matches VIDEO_SCALE_PACK, lower word is millihertz. */
+         if (dims)
+            *dims = (unsigned)((uint64_t)info >> 32);
+         if (s && len)
+            snprintf(s, len, "%.2f Hz", (float)(uint32_t)info / 1000.0f);
+         return;
+      }
+   }
+
+   if (!android_display_modes_acquire(env, &modes))
+      return;
+
+   i = android_display_current_index(&modes);
+   if (i < modes.count)
+   {
+      const jint *mode = android_display_mode_at(&modes, i);
+      if (dims)
+         *dims = (unsigned)mode[1];
+      if (s && len)
+         snprintf(s, len, "%.2f Hz", (float)mode[2] / 1000.0f);
+   }
+   android_display_modes_release(env, &modes);
+}
+
+/* Re-assert the chosen mode and frame rate on a window that has just
+ * been created.  Called from the INIT_WINDOW path, which is where a
+ * resume produces a fresh surface. */
+void android_display_server_reapply_mode(void)
+{
+   JNIEnv *env = jni_thread_getenv();
+
+   if (!android_last_mode_id || !env || !g_android)
+      return;
+
+   if (g_android->setDisplayModeId)
+   {
+      jboolean ok = JNI_FALSE;
+      CALL_BOOLEAN_METHOD_PARAM(env, ok, g_android->activity->clazz,
+            g_android->setDisplayModeId, (jint)android_last_mode_id);
+      RARCH_LOG("[Android] Re-applied display mode %d on new window"
+            " (accepted: %s).\n", android_last_mode_id,
+            (ok == JNI_TRUE) ? "yes" : "no");
+   }
+
+#if __ANDROID_API__ >= 30
+   if (android_app_window(g_android) && android_last_mode_hz > 0.0f)
+      ANativeWindow_setFrameRate(android_app_window(g_android),
+            android_last_mode_hz,
+            ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+#endif
+}
+
+/* Step to the adjacent video mode.
+ *
+ * "Adjacent" means the next entry with a DIFFERENT resolution, the
+ * way the win32 server reads it: a phone lists the same size at
+ * several refresh rates, and stepping through those one at a time
+ * would make the control feel broken - several presses that change
+ * nothing visible.  Rates are chosen from the resolution list
+ * instead; this control moves between sizes.
+ *
+ * Wraps at both ends, so holding either direction cycles rather than
+ * sticking.  When only one distinct size exists there is nowhere to
+ * go and this reports failure, which is what lets the caller fall
+ * through to the video driver's own handler.
+ *
+ * @dir is +1 for next, -1 for previous. */
+static bool android_display_server_step_video_output(void *data, int dir)
+{
+   struct android_display_modes modes;
+   JNIEnv *env        = jni_thread_getenv();
+   unsigned curr_dims = 0;
+   unsigned dims      = 0;
+   float hz           = 0.0f;
+   int best_id        = -1;
+   unsigned current, count, i;
+
+   if (!g_android || !g_android->setDisplayModeId ||
+       !android_display_modes_acquire(env, &modes))
+      return false;
+
+   count   = modes.count;
+   current = android_display_current_index(&modes);
+   if (current < count)
+      curr_dims = (unsigned)android_display_mode_at(&modes, current)[1];
+   else
+      current = 0;
+
+   for (i = 1; i <= count; i++)
+   {
+      unsigned idx = (dir > 0)
+         ? (current + i) % count
+         : (current + count - (i % count)) % count;
+      const jint *mode = android_display_mode_at(&modes, idx);
+
+      if ((unsigned)mode[1] == curr_dims)
+         continue;
+
+      dims    = (unsigned)mode[1];
+      hz      = (float)mode[2] / 1000.0f;
+      best_id = android_display_match_mode(&modes, &dims, hz);
+      break;
+   }
+
+   android_display_modes_release(env, &modes);
+   return android_display_server_request_mode(env, best_id, dims, hz);
+}
+
+static void android_display_server_get_video_output_next(void *data)
+{
+   android_display_server_step_video_output(data, 1);
+}
+
+static void android_display_server_get_video_output_prev(void *data)
+{
+   android_display_server_step_video_output(data, -1);
+}
+
+/* The caller caches the result. Resolve the method only when the
+ * system property did not supply a density. */
+static int android_display_density_dpi(void)
+{
+   JNIEnv *env = jni_thread_getenv();
+   jobject activity;
+   jclass cls;
+   jmethodID mid;
+   jint dpi;
+
+   if (!env || !g_android || !g_android->activity)
+      return 0;
+
+   activity = g_android->activity->clazz;
+   if (!activity)
+      return 0;
+   cls = (*env)->GetObjectClass(env, activity);
+   if (!cls)
+      goto fail;
+   mid = (*env)->GetMethodID(env, cls, "getDisplayDensityDpi", "()I");
+   (*env)->DeleteLocalRef(env, cls);
+   if (!mid)
+      goto fail;
+
+   dpi = (*env)->CallIntMethod(env, activity, mid);
+   if ((*env)->ExceptionCheck(env))
+      goto fail;
+   return dpi > 0 ? (int)dpi : 0;
+
+fail:
+   (*env)->ExceptionClear(env);
+   return 0;
+}
+
+/* ro.sf.lcd_density first, as before; then the density Android reports
+ * to apps.  This used to run "wm density" through a shell, which
+ * prints "Physical density: <n>": atoi() read that as 0, so the
+ * fallback never gave a density, and from an app it is often refused
+ * anyway. */
+static int android_display_dpi_get_density(void)
+{
+   char prop[PROP_VALUE_MAX] = {0};
+   int dpi;
+
+   /* A property: read in-process, not through a getprop child. */
+   __system_property_get("ro.sf.lcd_density", prop);
+   if ((dpi = atoi(prop)) > 0)
+      return dpi;
+
+   return android_display_density_dpi();
+}
+
+bool android_display_get_metrics(void *data,
+	enum display_metric_types type, float *value)
+{
+   static int dpi = -1;
+
+   switch (type)
+   {
+      case DISPLAY_METRIC_MM_WIDTH:
+      case DISPLAY_METRIC_MM_HEIGHT:
+         return false;
+      case DISPLAY_METRIC_DPI:
+         if (dpi == -1)
+         {
+            if ((dpi = android_display_dpi_get_density()) <= 0)
+               goto dpi_fallback;
+         }
+         *value = (float)dpi;
+         break;
+      case DISPLAY_METRIC_NONE:
+      default:
+         *value = 0;
+         return false;
+   }
+
+   return true;
+
+dpi_fallback:
+   /* add a fallback in case the device doesn't report DPI.
+    * Hopefully fixes issues with the moto G2. */
+   dpi    = 90;
+   *value = (float)dpi;
+   return true;
+}
+
+bool android_display_has_focus(void *data)
+{
+   struct android_app *android_app = (struct android_app*)g_android;
+   if (!android_app)
+      return true;
+
+   /* The focus commands publish this with a release store
+    * (android_input_poll_main_cmd), so the acquire load carries the
+    * ordering by itself and there is no second field here to read
+    * with it. The input poll reaches this every frame. */
+   return !retro_atomic_load_acquire_int(&android_app->unfocused);
+}
+
+/* The thread's looper is ident-based - prepared with
+ * ALOOPER_PREPARE_ALLOW_NON_CALLBACKS - so a poll here reports
+ * readiness and consumes nothing; the next android_input_poll
+ * dispatches the ident as it always did. Input, app commands and the
+ * sensor queue all arrive through this one object. */
+static bool android_display_server_idle_wait(void *data, unsigned ms)
+{
+   (void)data;
+   if (!ALooper_forThread())
+      return false;
+   ALooper_pollOnce((int)ms, NULL, NULL, NULL);
+   return true;
+}
+
+/* The EDID of the display in use, where Android lets an app see it.
+ *
+ * There is no API for the block. SurfaceFlinger holds it, but hands
+ * it only to system code, and what the SDK publishes -
+ * Display.getDeviceProductInfo(), API 31 - is the identity alone,
+ * with no timings, chromaticity or extension blocks for the decoder
+ * to show. Assembling a block from that would mean inventing the
+ * timings, which the menu would then present as read from the
+ * display.
+ *
+ * What remains is the copy the kernel driver keeps in sysfs, on the
+ * devices whose kernel and SELinux policy leave it readable. Those
+ * are the devices this matters on - a TV box or console driving an
+ * external display over HDMI - and there are two layouts:
+ *
+ *   /sys/class/drm/<card>-<connector>/edid
+ *      a DRM/KMS display driver; the same reader the Linux servers
+ *      use, first enabled connector, raw bytes
+ *   /sys/class/amhdmitx/amhdmitx0/rawedid
+ *      the vendor Amlogic HDMI driver most Android TV boxes ship,
+ *      which prints the block as text
+ *
+ * A phone or tablet panel has neither, and the menu says why there is
+ * nothing to show. Called from the menu only, never on a frame path:
+ * both nodes return what the driver cached at hotplug, so nothing
+ * here touches the DDC bus. */
+static const uint8_t android_edid_header[8] =
+   { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
+
+/* rawedid is one unbroken run of "%02x", every block the driver read,
+ * then a newline. With no display attached it prints the zeroed
+ * buffer, which the header test turns away. */
+static int android_display_server_edid_amhdmitx(uint8_t *out, size_t max)
+{
+   size_t n = 0;
+   int hi   = -1;
+   int c;
+   FILE *f  = fopen("/sys/class/amhdmitx/amhdmitx0/rawedid", "rb");
+
+   if (!f)
+      return -1;
+   while (n < max && (c = getc(f)) != EOF)
+   {
+      int v;
+      if (c >= '0' && c <= '9')
+         v = c - '0';
+      else if (c >= 'a' && c <= 'f')
+         v = c - 'a' + 10;
+      else if (c >= 'A' && c <= 'F')
+         v = c - 'A' + 10;
+      else
+         break;
+      if (hi < 0)
+         hi       = v;
+      else
+      {
+         out[n++] = (uint8_t)((hi << 4) | v);
+         hi       = -1;
+      }
+   }
+   fclose(f);
+   /* whole blocks only */
+   n -= n % 128;
+   if (!n || memcmp(out, android_edid_header, sizeof(android_edid_header)))
+      return -1;
+   return (int)n;
+}
+
+static int android_display_server_get_edid(void *data,
+      uint8_t *out, size_t max)
+{
+   int n;
+   (void)data;
+   if (!out || max < 128)
+      return -1;
+   if ((n = edid_sysfs_read(NULL, out, max)) > 0)
+      return n;
+   return android_display_server_edid_amhdmitx(out, max);
+}
+
+const video_display_server_t dispserv_android = {
+   android_display_server_init,
+   android_display_server_destroy,
+   android_display_server_set_window_opacity,
+   android_display_server_set_window_progress,
+   NULL, /* set_window_decorations */
+   android_display_server_set_resolution,
+   android_display_server_get_resolution_list,
+   NULL, /* get_output_options */
+   android_display_server_set_screen_orientation,
+   NULL, /* get_screen_orientation */
+   android_display_server_get_refresh_rate,
+   android_display_server_get_video_output_size,
+   android_display_server_get_video_output_prev,
+   android_display_server_get_video_output_next,
+   android_display_get_metrics,
+   android_display_server_get_flags,
+   NULL, /* get_scanline */
+   NULL, /* wait_vblank */
+   NULL, /* modeline_list_outputs */
+   NULL, /* modeline_open */
+   NULL, /* modeline_close */
+   NULL, /* modeline_caps */
+   NULL, /* modeline_enum */
+   NULL, /* modeline_add */
+   NULL, /* modeline_update */
+   NULL, /* modeline_delete */
+   NULL, /* modeline_set */
+   NULL, /* modeline_flush */
+   android_display_server_get_edid,
+   android_display_server_idle_wait,
+   "android"
+};

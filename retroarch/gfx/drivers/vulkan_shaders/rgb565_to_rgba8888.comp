@@ -1,0 +1,44 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 3, rgba8) writeonly uniform image2D uImage;
+layout(set = 0, binding = 4, std430) readonly buffer SSBO
+{
+	uint packed_pixels[];
+};
+
+layout(set = 0, binding = 0, std140) uniform UBO
+{
+	uvec2 resolution;
+	uint pixel_stride;
+	// First pixel of the source rectangle: a frame lent to the core
+	// and pushed back as a window into the loan starts partway in.
+	uint pixel_offset;
+};
+
+vec3 rgb565_to_rgb888(uint word)
+{
+	return vec3((uvec3(word) >> uvec3(11, 5, 0)) & uvec3(31, 63, 31)) / vec3(31.0, 63.0, 31.0);
+}
+
+void main()
+{
+	// We work on two horizontal pixels in parallel since we cannot rely on 16-bit storage.
+	uvec2 first_input_pixel = gl_GlobalInvocationID.xy;
+	uvec2 first_output_pixel = first_input_pixel * uvec2(2, 1);
+
+	if (all(lessThan(first_output_pixel, resolution)))
+	{
+		uint pixel = pixel_offset + first_input_pixel.y * pixel_stride + first_output_pixel.x;
+		uint word = packed_pixels[pixel >> 1u];
+		bool high = (pixel & 1u) != 0u;
+		uint first = high ? word >> 16u : word;
+		imageStore(uImage, ivec2(first_output_pixel), vec4(rgb565_to_rgb888(first), 1.0));
+		if (first_output_pixel.x + 1u < resolution.x)
+		{
+			uint second = high ? packed_pixels[(pixel >> 1u) + 1u] : word >> 16u;
+			imageStore(uImage, ivec2(first_output_pixel) + ivec2(1, 0), vec4(rgb565_to_rgb888(second), 1.0));
+		}
+	}
+}
