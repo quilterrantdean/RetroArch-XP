@@ -41,7 +41,7 @@ static void rc_hash_dispatch_message_va(const rc_hash_message_callback_func call
   char buffer[1024];
 
 #ifdef __STDC_SECURE_LIB__
-  vsprintf_s(buffer, sizeof(buffer), format, args);
+  xp_vsprintf_s(buffer, sizeof(buffer), format, args);
 #elif __STDC_VERSION__ >= 199901L /* vsnprintf requires c99 */
   vsnprintf(buffer, sizeof(buffer), format, args);
 #else /* c89 doesn't have a size-limited vsprintf function - assume the buffer is large enough */

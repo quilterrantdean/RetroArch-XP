@@ -234,7 +234,7 @@ static void rc_client_log_message_va(const rc_client_t* client, const char* form
     char buffer[2048];
 
 #ifdef __STDC_SECURE_LIB__
-    vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, format, args);
+    xp_vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, format, args);
 #elif __STDC_VERSION__ >= 199901L /* vsnprintf requires c99 */
     vsnprintf(buffer, sizeof(buffer), format, args);
 #else /* c89 doesn't have a size-limited vsprintf function - assume the buffer is large enough */
@@ -3388,7 +3388,7 @@ rc_client_async_handle_t* rc_client_begin_identify_and_change_media(rc_client_t*
       /* when changing discs, if the disc is not supported by the system, allow it. this is
        * primarily for games that support user-provided audio CDs, but does allow using discs
        * from other systems for games that leverage user-provided discs. */
-      strcpy_s(hash, sizeof(hash), "[NO HASH]");
+      xp_strcpy_s(hash, sizeof(hash), "[NO HASH]");
     }
 
     game_hash = rc_client_find_game_hash(client, hash);

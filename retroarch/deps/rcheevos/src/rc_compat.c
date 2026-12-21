@@ -60,7 +60,7 @@ int rc_snprintf(char* buffer, size_t size, const char* format, ...)
   va_start(args, format);
 
 #ifdef __STDC_SECURE_LIB__
-  result = vsprintf_s(buffer, size, format, args);
+  result = xp_vsprintf_s(buffer, size, format, args);
 #else
   /* assume buffer is large enough and ignore size */
   (void)size;

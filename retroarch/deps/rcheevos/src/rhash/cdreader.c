@@ -313,7 +313,7 @@ static void* cdreader_open_cue_track(const char* path, uint32_t track, const rc_
           ++ptr;
 
         /* convert mm:ss:ff to sector count */
-        sscanf_s(ptr, "%d:%d:%d", &m, &s, &f);
+        sscanf(ptr, "%d:%d:%d", &m, &s, &f);
         sector_offset = ((m * 60) + s) * 75 + f;
 
         if (current_track.first_sector == -1)
@@ -707,8 +707,8 @@ static void* cdreader_open_gdi_track(const char* path, uint32_t track, const rc_
           largest_track_size = track_size;
           largest_track = current_track;
           largest_track_lba = lba;
-          strcpy_s(largest_track_file, sizeof(largest_track_file), file);
-          strcpy_s(largest_track_sector_size, sizeof(largest_track_sector_size), sector_size);
+          xp_strcpy_s(largest_track_file, sizeof(largest_track_file), file);
+          xp_strcpy_s(largest_track_sector_size, sizeof(largest_track_sector_size), sector_size);
         }
       }
     }
@@ -738,8 +738,8 @@ static void* cdreader_open_gdi_track(const char* path, uint32_t track, const rc_
   if (largest_track != 0 && largest_track != current_track)
   {
     current_track = largest_track;
-    strcpy_s(file, sizeof(file), largest_track_file);
-    strcpy_s(sector_size, sizeof(sector_size), largest_track_sector_size);
+    xp_strcpy_s(file, sizeof(file), largest_track_file);
+    xp_strcpy_s(sector_size, sizeof(sector_size), largest_track_sector_size);
     lba = largest_track_lba;
   }
 
