@@ -214,7 +214,8 @@ jobs:
       - name: Compilar retroarch.exe
         run: |
           cd retroarch
-          # The legacy fixed-function GL1 driver is separate from HAVE_OPENGL.
+          # GL1 is separate from HAVE_OPENGL; Cheevos indicators require widgets,
+          # and the official sounds/unlock.ogg asset requires the built-in Vorbis decoder.
           make -f Makefile.win -j"$(nproc)" \
             CC=i686-w64-mingw32-gcc-win32 \
             CXX=i686-w64-mingw32-g++-win32 \
@@ -226,6 +227,7 @@ jobs:
             HAVE_XMB=0 \
             HAVE_OZONE=0 \
             HAVE_RGUI=1 \
+            HAVE_GFX_WIDGETS=1 \
             HAVE_OPENGL=1 \
             HAVE_OPENGL1=1 \
             HAVE_GLSL=1 \
@@ -235,6 +237,9 @@ jobs:
             HAVE_WAVEOUT=1 \
             HAVE_WINMM=1 \
             HAVE_XAUDIO=1 \
+            HAVE_AUDIOMIXER=1 \
+            HAVE_RWAV=1 \
+            HAVE_RVORBIS=1 \
             HAVE_CHEEVOS=1 \
             HAVE_CRYPTO=1 \
             HAVE_KEYCHAIN=1 \
@@ -246,14 +251,20 @@ jobs:
             HAVE_ONLINE_UPDATER=0 \
             HAVE_LUA=0
 
-      - name: Confirmar backends GL, GL1, D3D8 e WaveOut
+      - name: Confirmar backends gráficos, widgets Cheevos e áudio de unlock
         run: |
           test -f retroarch/obj-w32/gfx/drivers/gl2.o
           test -f retroarch/obj-w32/gfx/drivers_shader/shader_glsl.o
           test -f retroarch/obj-w32/gfx/drivers/gl1.o
           test -f retroarch/obj-w32/gfx/drivers/d3d8.o
           test -f retroarch/obj-w32/audio/drivers/waveout.o
-          echo "GL/GLSL, GL1, D3D8 e WaveOut foram compilados."
+          test -f retroarch/obj-w32/gfx/gfx_widgets.o
+          test -f retroarch/obj-w32/gfx/widgets/gfx_widget_achievement_popup.o
+          test -f retroarch/obj-w32/gfx/widgets/gfx_widget_progress_message.o
+          test -f retroarch/obj-w32/tasks/task_audio_mixer.o
+          test -f retroarch/obj-w32/libretro-common/audio/audio_mixer.o
+          test -f retroarch/obj-w32/libretro-common/formats/vorbis/rvorbis.o
+          echo "GL/GLSL, GL1, D3D8, WaveOut, widgets Cheevos e descodificador OGG foram compilados."
 
       - name: Auditar compatibilidade Windows XP (PE 5.01, DLLs, *_s e Cheevos/TLS)
         run: |
@@ -270,8 +281,11 @@ jobs:
             echo "=== DLLs importadas ==="
             i686-w64-mingw32-objdump -p out/retroarch.exe | grep -i 'DLL Name:' | sort -u
             echo ""
-            echo "=== Verificacao Cheevos e RetroSSL ==="
+            echo "=== Verificacao Cheevos, Unlock Sound, widgets e RetroSSL ==="
             grep -a -q 'dorequest.php' out/retroarch.exe && echo "CHEEVOS: SIM" || echo "CHEEVOS: NAO"
+            grep -a -q 'cheevos_unlock_sound_enable' out/retroarch.exe && echo "Unlock Sound option: SIM" || echo "Unlock Sound option: NAO"
+            test -f retroarch/obj-w32/gfx/gfx_widgets.o && echo "GFX widgets OBJ: SIM" || echo "GFX widgets OBJ: NAO"
+            test -f retroarch/obj-w32/libretro-common/formats/vorbis/rvorbis.o && echo "OGG/Vorbis decoder OBJ: SIM" || echo "OGG/Vorbis decoder OBJ: NAO"
             test -f retroarch/obj-w32/libretro-common/net/net_socket_ssl_retro.o && echo "RETROSSL OBJ: SIM" || echo "RETROSSL OBJ: NAO"
             echo ""
             echo "=== Funcoes *_s importadas no .exe ==="
@@ -279,6 +293,11 @@ jobs:
           } | tee out/xp-audit.txt
           test -z "$BAD_S"
           grep -a -q 'dorequest.php' out/retroarch.exe
+          grep -a -q 'cheevos_unlock_sound_enable' out/retroarch.exe
+          test -f retroarch/obj-w32/gfx/widgets/gfx_widget_achievement_popup.o
+          test -f retroarch/obj-w32/gfx/widgets/gfx_widget_progress_message.o
+          test -f retroarch/obj-w32/libretro-common/audio/audio_mixer.o
+          test -f retroarch/obj-w32/libretro-common/formats/vorbis/rvorbis.o
           test -f retroarch/obj-w32/libretro-common/net/net_socket_ssl_retro.o
 
       - name: Publicar artefacto (retroarch.exe + xp-audit.txt)
