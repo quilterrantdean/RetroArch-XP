@@ -124,7 +124,7 @@
  * of NET_HTTP_STALL_POLL_GAP between two calls is a caller that was not
  * driving it (a suspended app, a paused queue), not a silent peer. */
 #ifndef NET_HTTP_STALL_TIMEOUT
-#define NET_HTTP_STALL_TIMEOUT      ((retro_time_t)60 * 1000000)
+#define NET_HTTP_STALL_TIMEOUT      ((retro_time_t)20 * 1000000)
 #endif
 #ifndef NET_HTTP_STALL_POLL_GAP
 #define NET_HTTP_STALL_POLL_GAP     ((retro_time_t)1000000)
@@ -454,6 +454,8 @@ struct dns_cache_entry
     * after creation.  Read through net_http_dns_entry_valid(). */
    retro_atomic_int_t valid;
 #ifdef HAVE_THREADS
+   /* 0 = running, 1 = finished (owner joins), 2 = detached by deinit (resolver frees). */
+   retro_atomic_int_t resolve_state;
    sthread_t *thread;
 #endif
    struct dns_cache_entry *next;
@@ -1250,6 +1252,7 @@ static struct dns_cache_entry *net_http_dns_cache_add(
    entry->timestamp = cpu_features_get_time_usec();
    retro_atomic_int_init(&entry->valid, addr != NULL);
 #ifdef HAVE_THREADS
+   retro_atomic_int_init(&entry->resolve_state, addr != NULL ? 1 : 0);
    entry->thread = NULL;
 #endif
    entry->next = dns_cache;
@@ -1627,7 +1630,7 @@ static struct addrinfo *net_http_resolve_addr(const char *domain, int port)
    char port_buf[6];
    struct addrinfo hints         = {0};
    struct addrinfo *addr         = NULL;
-#if defined(HAVE_SOCKET_LEGACY) || defined(WIIU)
+#if defined(HAVE_SOCKET_LEGACY) || defined(WIIU) || (defined(_WIN32) && defined(_WIN32_WINNT) && _WIN32_WINNT < 0x0600)
    int family                    = AF_INET;
 #else
    int family                    = AF_UNSPEC;
@@ -1664,12 +1667,25 @@ static struct addrinfo *net_http_resolve_addr(const char *domain, int port)
 static void net_http_resolve(void *data)
 {
    struct dns_cache_entry *entry = (struct dns_cache_entry*)data;
-   entry->addr = net_http_resolve_addr(entry->domain, entry->port);
-   /* The entry is the owner's from here on: not one more access. */
-   retro_atomic_store_release_int(&entry->valid, 1);
+   struct addrinfo *addr = net_http_resolve_addr(entry->domain, entry->port);
 #ifdef HAVE_THREADS
+   entry->addr = addr;
+   if (!retro_atomic_cas_int(&entry->resolve_state, 0, 1))
+   {
+      /* net_http_deinit() detached this resolver while getaddrinfo() was blocked. */
+      if (entry->addr)
+         freeaddrinfo_retro(entry->addr);
+      free(entry->domain);
+      free(entry);
+      return;
+   }
+   /* State is now 1 (finished): owner will join before freeing entry or dns_cache_ec. */
+   retro_atomic_store_release_int(&entry->valid, 1);
    if (dns_cache_ec_ready)
       retro_eventcount_notify(&dns_cache_ec);
+#else
+   entry->addr = addr;
+   retro_atomic_store_release_int(&entry->valid, 1);
 #endif
 }
 
@@ -1872,7 +1888,7 @@ static bool net_http_connect(struct http_t *state)
 
          /* Temp fix, don't use new timeout/poll code for cheevos http requests */
          timeout = true;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(HAVE_RETROSSL)
          if (!strcmp(state->request.domain, "retroachievements.org"))
             timeout = false;
 #endif
@@ -3434,6 +3450,9 @@ void net_http_deinit(void)
 {
    struct conn_pool_entry *conns   = conn_pool;
    struct dns_cache_entry *entries = dns_cache;
+#ifdef HAVE_THREADS
+   bool has_detached = false;
+#endif
 
    conn_pool = NULL;
    dns_cache = NULL;
@@ -3450,7 +3469,18 @@ void net_http_deinit(void)
       struct dns_cache_entry *next = entries->next;
 #ifdef HAVE_THREADS
       if (entries->thread)
+      {
+         if (retro_atomic_cas_int(&entries->resolve_state, 0, 2))
+         {
+            /* Resolver is still blocked in getaddrinfo(); detach so exit completes. */
+            sthread_detach(entries->thread);
+            entries->thread = NULL;
+            has_detached = true;
+            entries = next;
+            continue;
+         }
          sthread_join(entries->thread);
+      }
 #endif
       if (entries->addr)
          freeaddrinfo_retro(entries->addr);
@@ -3460,8 +3490,8 @@ void net_http_deinit(void)
    }
 
 #ifdef HAVE_THREADS
-   /* Every resolver has been joined, so none can notify any more. */
-   if (dns_cache_ec_ready)
+   /* Free the eventcount only when every resolver has been joined. */
+   if (!has_detached && dns_cache_ec_ready)
    {
       retro_eventcount_free(&dns_cache_ec);
       dns_cache_ec_ready = false;

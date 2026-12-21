@@ -885,7 +885,7 @@ static int tls_uncork(struct ssl_state *s)
    if (s->connect_nonblock)
       return 0;
    if (s->cork_len)
-      ok = socket_send_all_blocking(s->fd, s->cork, s->cork_len, true);
+      ok = socket_send_all_blocking_with_timeout(s->fd, s->cork, s->cork_len, SSL_SOCKET_IO_TIMEOUT_MS, true);
    s->cork_len = 0;
    if (!ok)
    {
@@ -1152,7 +1152,7 @@ static int tls_send_record(struct ssl_state *s, uint8_t type,
    {
       /* a flight larger than the cork (a client certificate chain)
        * goes out in more than one write */
-      ok = socket_send_all_blocking(s->fd, s->cork, s->cork_len, true);
+      ok = socket_send_all_blocking_with_timeout(s->fd, s->cork, s->cork_len, SSL_SOCKET_IO_TIMEOUT_MS, true);
       s->cork_len = 0;
       if (!ok)
       {
@@ -1168,7 +1168,7 @@ static int tls_send_record(struct ssl_state *s, uint8_t type,
       free(rec);
       return 0;
    }
-   ok = socket_send_all_blocking(s->fd, rec, rec_len, true);
+   ok = socket_send_all_blocking_with_timeout(s->fd, rec, rec_len, SSL_SOCKET_IO_TIMEOUT_MS, true);
    free(rec);
    if (!ok)
    {
@@ -3127,6 +3127,19 @@ void* ssl_socket_init(int fd, const char *domain)
    {
       int one = 1;
       setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
+   }
+#endif
+#if defined(SO_SNDTIMEO) && defined(SO_RCVTIMEO)
+   {
+#ifdef _WIN32
+      DWORD io_timeout = (DWORD)SSL_SOCKET_IO_TIMEOUT_MS;
+#else
+      struct timeval io_timeout;
+      io_timeout.tv_sec  = SSL_SOCKET_IO_TIMEOUT_MS / 1000;
+      io_timeout.tv_usec = (SSL_SOCKET_IO_TIMEOUT_MS % 1000) * 1000;
+#endif
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&io_timeout, sizeof(io_timeout));
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&io_timeout, sizeof(io_timeout));
    }
 #endif
    s->fd     = fd;
