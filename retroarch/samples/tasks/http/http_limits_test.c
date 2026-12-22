@@ -1,5 +1,6 @@
-/* Bounds on net_http's DNS cache and connection pool, the socket family
- * fallback and IPv6 literal handling, without network I/O: net_http.c is
+/* Bounds on net_http's DNS cache and connection pool and on opening a
+ * connection, the socket family fallback and IPv6 literal handling,
+ * without network I/O: net_http.c is
  * included whole and the clock, the resolver and the socket calls are
  * stubbed. */
 #include <assert.h>
@@ -49,11 +50,46 @@ static int test_socket(int family, int type, int protocol)
 /* Connect fails for the address in fail_addr, succeeds otherwise, and
  * records which address it was asked for. */
 static struct addrinfo *fail_addr, *last_connect;
-bool socket_connect_with_timeout(int fd, void *addr, int timeout)
+/* Nobody answers: every connect stays pending. */
+static bool     silent_peers;
+static unsigned connects;
+int socket_connect_begin(int fd, void *addr)
 {
-   (void)fd; (void)timeout;
+   (void)fd;
+   connects++;
    last_connect = (struct addrinfo*)addr;
-   return addr != fail_addr;
+   if (silent_peers)
+      return SOCKET_CONNECT_PENDING;
+   return addr != fail_addr ? SOCKET_CONNECT_READY : SOCKET_CONNECT_ERROR;
+}
+int socket_connect_step(int fd, void *addr)
+{
+   (void)fd;
+   assert(addr == last_connect);
+   return silent_peers ? SOCKET_CONNECT_PENDING : SOCKET_CONNECT_READY;
+}
+
+/* A server that takes the request whole and answers a byte at a time,
+ * one every drip_every microseconds. */
+static const char   drip_head[] = "HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n";
+static size_t       drip_pos;
+static retro_time_t drip_every, drip_next;
+ssize_t socket_send_all_nonblocking(int fd, const void *data, size_t len,
+      bool no_signal)
+{
+   (void)fd; (void)data; (void)no_signal;
+   return (ssize_t)len;
+}
+ssize_t socket_receive_all_nonblocking(int fd, bool *error, void *data,
+      size_t len)
+{
+   (void)fd; (void)error; (void)len;
+   if (now < drip_next)
+      return 0;
+   drip_next      = now + drip_every;
+   *(char*)data   = drip_pos < sizeof(drip_head) - 1 ? drip_head[drip_pos] : 'x';
+   drip_pos++;
+   return 1;
 }
 
 static void check(int ok, const char *what)
@@ -245,6 +281,134 @@ static void test_family_fallback(void)
 
    refuse_v6 = false;
    fail_addr = NULL;
+}
+
+/* ---- opening a connection ---- */
+
+/* A connect used to be waited out on the spot, on the thread every
+ * transfer shares. Now a call only looks how far it got, an address that
+ * does not answer gives way to the next, and however many there are, the
+ * transfer ends within its stall timeout. */
+static void test_connect_steps(void)
+{
+   struct http_t state;
+   struct addrinfo list[8];
+   struct http_connection_t *conn;
+   struct http_t *h;
+   retro_time_t start, step = 100000;
+   unsigned i;
+
+   make_list(&ai4a, &ai4b, &ai6);
+   silent_peers = true;
+   connects     = 0;
+   memset(&state, 0, sizeof(state));
+   state.request.domain = "silent.invalid";
+   state.request.port   = 80;
+   net_http_init();
+   assert(net_http_dns_cache_add(state.request.domain, 80, &ai4a));
+   assert(net_http_new_socket(&state) && state.conn);
+   start = now;
+   check(net_http_connect(&state) && !state.conn->connected
+         && state.conn->wait_write && !state.conn->wait_read
+         && now == start && last_connect == &ai4a,
+         "a pending connect returns, to be waited on for writing");
+   now = start + NET_HTTP_CONNECT_TIMEOUT;
+   check(net_http_connect(&state) && last_connect == &ai4a && connects == 1,
+         "an address keeps its whole time to answer");
+   closed_sockets = 0;
+   now++;
+   check(net_http_connect(&state) && last_connect == &ai4b && connects == 2
+         && closed_sockets == 1 && !state.conn->connected,
+         "then its socket is closed and the next address is tried");
+   check(state.fail_stage && !strcmp(state.fail_stage, "socket_connect_failed")
+         && state.fail_code == net_http_timeout_error(),
+         "and the failure kept is the first one, as a timeout");
+   silent_peers = false;
+   check(net_http_connect(&state) && state.conn->connected && connects == 2,
+         "a pending connect that is answered ends connected");
+   net_http_conn_pool_remove(state.conn);
+   net_http_deinit();
+
+   /* Eight addresses at five seconds each would be forty. */
+   silent_peers = true;
+   connects     = 0;
+   memset(list, 0, sizeof(list));
+   for (i = 0; i < ARRAY_SIZE(list); i++)
+   {
+      list[i]         = ai4a;
+      list[i].ai_next = i + 1 < ARRAY_SIZE(list) ? &list[i + 1] : NULL;
+   }
+   net_http_init();
+   assert(net_http_dns_cache_add("silent.invalid", 80, &list[0]));
+   conn = net_http_connection_new("http://silent.invalid/a", "GET", NULL);
+   while (!net_http_connection_iterate(conn)) { }
+   assert(net_http_connection_done(conn));
+   h = net_http_new(conn);
+   net_http_connection_free(conn);
+   for (start = now; !net_http_update(h, NULL, NULL); now += step)
+      assert(now - start < 60 * 1000000);
+   printf("  8 silent addresses: failed after %u s, %u tried\n",
+         (unsigned)((now - start) / 1000000), connects);
+   check(h->err && now - start <= NET_HTTP_STALL_TIMEOUT + 2 * step
+         && connects > 1 && !conn_pool,
+         "a host whose addresses are all silent fails in bounded time");
+   net_http_delete(h);
+   net_http_deinit();
+   silent_peers = false;
+}
+
+/* ---- the limit on a whole transfer ---- */
+
+/* Drives a request to the dripping server for up to @most, a call every
+ * half second but for one pause of @pause; returns how long it lasted. */
+static retro_time_t drip_transfer(unsigned limit_ms, retro_time_t most,
+      retro_time_t pause, const char **why)
+{
+   struct http_connection_t *conn =
+      net_http_connection_new("http://drip.invalid/a", "GET", NULL);
+   struct http_t *h;
+   retro_time_t start = now;
+
+   net_http_init();
+   assert(net_http_dns_cache_add("drip.invalid", 80, &ai4a));
+   while (!net_http_connection_iterate(conn)) { }
+   assert(net_http_connection_done(conn));
+   net_http_connection_set_time_limit(conn, limit_ms);
+   h          = net_http_new(conn);
+   drip_pos   = 0;
+   drip_next  = now;
+   drip_every = 5 * 1000000;
+   net_http_connection_free(conn);
+   while (now - start < most && !net_http_update(h, NULL, NULL))
+   {
+      now += 500000 + pause;
+      pause = 0;
+   }
+   *why = net_http_failure(h, NULL);
+   net_http_delete(h);
+   net_http_deinit();
+   return now - start;
+}
+
+static void test_time_limit(void)
+{
+   const char *why;
+   retro_time_t took;
+
+   make_list(&ai4a, &ai4b, &ai6);
+   took = drip_transfer(0, 600 * (retro_time_t)1000000, 0, &why);
+   check(!why && took >= 600 * (retro_time_t)1000000,
+         "without a limit, a byte every 5 s keeps a transfer going");
+   took = drip_transfer(60000, 600 * (retro_time_t)1000000, 0, &why);
+   printf("  a byte every 5 s, limit 60 s: ended after %.1f s\n",
+         (double)took / 1000000);
+   check(why && !strcmp(why, "time_limit")
+         && took > 60 * 1000000 && took <= 61 * 1000000,
+         "a limit ends it all the same");
+   took = drip_transfer(60000, 600 * (retro_time_t)1000000, 100 * 1000000, &why);
+   check(why && !strcmp(why, "time_limit")
+         && took > 160 * 1000000 && took <= 162 * 1000000,
+         "time the transfer was not driven does not count");
 }
 
 /* ---- IPv6 literals ---- */
@@ -467,6 +631,8 @@ int main(void)
    test_dns_cap();
    test_pool_limits();
    test_family_fallback();
+   test_connect_steps();
+   test_time_limit();
    test_ipv6_literals();
    test_redirect_scheme();
    test_redirect_credentials();

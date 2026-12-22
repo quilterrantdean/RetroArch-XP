@@ -63,6 +63,12 @@ void net_http_connection_take_headers(struct http_connection_t *conn, char *head
  * default. */
 void net_http_connection_set_redirects(struct http_connection_t *conn, bool follow);
 
+/* The transfer as a whole, name lookup and redirects included, fails
+ * once it was driven for @ms, however the peer keeps it moving. For a
+ * request with a short answer that other things wait for: a transfer has
+ * no such limit by default, only one on how long nothing moves. */
+void net_http_connection_set_time_limit(struct http_connection_t *conn, unsigned ms);
+
 struct ssl_socket_retro_config;
 
 /**

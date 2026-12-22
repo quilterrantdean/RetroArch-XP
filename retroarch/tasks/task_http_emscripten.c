@@ -708,6 +708,17 @@ void* task_push_http_post_transfer_with_user_agent(const char *url,
          user_agent, NULL, mute, NULL, cb, user_data);
 }
 
+/* The browser has the time limits here */
+void* task_push_http_post_transfer_with_time_limit(const char *url,
+   const char *post_data, bool mute,
+   const char *type, const char *user_agent, unsigned time_limit_ms,
+   retro_task_callback_t cb, void *user_data)
+{
+   (void)time_limit_ms;
+   return task_push_http_post_transfer_with_user_agent(url, post_data,
+         mute, type, user_agent, cb, user_data);
+}
+
 void* task_push_http_post_transfer_with_headers(const char *url,
    const char *post_data, bool mute,
    const char *type, const char *headers,

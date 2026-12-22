@@ -134,6 +134,12 @@ void *task_push_http_post_transfer(const char *url, const char *post_data, bool 
 void *task_push_http_post_transfer_with_user_agent(const char *url, const char *post_data, bool mute,
    const char *type, const char *user_agent, retro_task_callback_t cb, void *user_data);
 
+/* The same, failing once @time_limit_ms have passed without the whole
+ * answer; 0 for no such limit. */
+void *task_push_http_post_transfer_with_time_limit(const char *url, const char *post_data, bool mute,
+   const char *type, const char *user_agent, unsigned time_limit_ms,
+   retro_task_callback_t cb, void *user_data);
+
 void *task_push_http_post_transfer_with_headers(const char *url, const char *post_data, bool mute,
    const char *type, const char *headers, retro_task_callback_t cb, void *user_data);
 

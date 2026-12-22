@@ -266,12 +266,14 @@ static void rcheevos_client_http_task_callback(retro_task_t* task,
 
    if (!http_data)
    {
-      CHEEVOS_LOG(RCHEEVOS_TAG "http_task returned null\n");
+      CHEEVOS_LOG(RCHEEVOS_TAG "http_task returned null: %s\n",
+            error ? error : "no reason given");
       callback_data->callback(&server_response, callback_data->callback_data);
    }
    else if (http_data->status < 0)
    {
-      CHEEVOS_LOG(RCHEEVOS_TAG "http_task returned %d\n", http_data->status);
+      CHEEVOS_LOG(RCHEEVOS_TAG "http_task returned %d: %s\n",
+            http_data->status, error ? error : "no reason given");
       callback_data->callback(&server_response, callback_data->callback_data);
    }
    else
@@ -361,6 +363,10 @@ void rcheevos_client_http_load_response(const rc_api_request_t* request,
 }
 #endif
 
+/* A login is answered with a few hundred bytes, and the game's load waits
+ * for it: a server that takes longer than this has not answered. */
+#define RCHEEVOS_LOGIN_TIME_LIMIT_MS 60000
+
 void rcheevos_client_server_call(const rc_api_request_t* request,
    rc_client_server_callback_t callback, void* callback_data, rc_client_t* client)
 {
@@ -386,6 +392,7 @@ void rcheevos_client_server_call(const rc_api_request_t* request,
 
    if (request->post_data)
    {
+      void *task;
       rcheevos_log_post_url(request->url, request->post_data);
 
 #ifdef CHEEVOS_JSON_OVERRIDE
@@ -406,9 +413,12 @@ void rcheevos_client_server_call(const rc_api_request_t* request,
       }
 #endif
 
-      task_push_http_post_transfer_with_user_agent(request->url,
+      task = task_push_http_post_transfer_with_time_limit(request->url,
          request->post_data, true, "POST", rcheevos_locals->user_agent_core,
+         strstr(request->post_data, "r=login") ? RCHEEVOS_LOGIN_TIME_LIMIT_MS : 0,
          rcheevos_client_http_task_callback, taskdata);
+      if (!task)
+         goto not_sent;
 
 #ifdef HAVE_PRESENCE
       if (strstr(request->post_data, "r=ping"))
@@ -418,9 +428,21 @@ void rcheevos_client_server_call(const rc_api_request_t* request,
    else
    {
       rcheevos_log_url(request->url);
-      task_push_http_transfer_with_user_agent(request->url,
+      if (!task_push_http_transfer_with_user_agent(request->url,
          true, "GET", rcheevos_locals->user_agent_core,
-         rcheevos_client_http_task_callback, taskdata);
+         rcheevos_client_http_task_callback, taskdata))
+         goto not_sent;
+   }
+   return;
+
+not_sent:
+   /* No task, so no callback: rc_client would wait for good */
+   CHEEVOS_LOG(RCHEEVOS_TAG "Could not start the request\n");
+   free(taskdata);
+   {
+      rc_api_server_response_t server_response;
+      memset(&server_response, 0, sizeof(server_response));
+      callback(&server_response, callback_data);
    }
 }
 

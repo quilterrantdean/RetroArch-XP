@@ -129,6 +129,11 @@
 #ifndef NET_HTTP_STALL_POLL_GAP
 #define NET_HTTP_STALL_POLL_GAP     ((retro_time_t)1000000)
 #endif
+/* How long one address of a host has to accept the connection, before
+ * the next one is tried. */
+#ifndef NET_HTTP_CONNECT_TIMEOUT
+#define NET_HTTP_CONNECT_TIMEOUT    ((retro_time_t)5 * 1000000)
+#endif
 
 enum response_part
 {
@@ -146,6 +151,13 @@ enum bodytype
    T_CHUNK
 };
 
+enum net_http_opening
+{
+   NET_HTTP_OPENING_NONE = 0, /* a socket, nothing sent */
+   NET_HTTP_OPENING_TCP,
+   NET_HTTP_OPENING_TLS
+};
+
 struct conn_pool_entry
 {
    char *domain;
@@ -154,6 +166,14 @@ struct conn_pool_entry
    int fd;
    int family;   /* of the address fd was created for */
    void *ssl_ctx;
+   /* Until connected: how far opening got, on which address counted
+    * from the first of @family, what the socket is waited on for, and
+    * when this address is given up on. */
+   retro_time_t open_until;
+   unsigned address;
+   enum net_http_opening opening;
+   bool wait_read;
+   bool wait_write;
    bool ssl;
    bool connected;
    bool isolated;
@@ -340,6 +360,8 @@ struct http_t
     * had got, and when it was last driven. */
    retro_time_t moved_at;
    retro_time_t polled_at;
+   /* When the whole transfer is given up on; 0 for never. */
+   retro_time_t deadline;
    size_t       moved_rx;
    size_t       moved_tx;
    unsigned     moved_stage;
@@ -367,6 +389,7 @@ struct http_connection_t
    void *source_data;
    const struct ssl_socket_retro_config *tls;
    int port;
+   unsigned time_limit_ms;
    bool ssl;
    bool no_redirect;
 };
@@ -383,6 +406,21 @@ static int net_http_socket_error(void)
    return 0;
 #else
    return errno;
+#endif
+}
+
+/* The code for a connection nobody answered in time: the socket has no
+ * error of its own to report for that. */
+static int net_http_timeout_error(void)
+{
+#if defined(_WIN32)
+   return WSAETIMEDOUT;
+#elif defined(__PS3__) || defined(VITA) || defined(WIIU) \
+      || (defined(GEKKO) && !defined(GEKKO_NATIVE)) || defined(_3DS) \
+      || !defined(ETIMEDOUT)
+   return 0;
+#else
+   return ETIMEDOUT;
 #endif
 }
 
@@ -1013,6 +1051,12 @@ void net_http_connection_set_redirects(
    conn->no_redirect = !follow;
 }
 
+void net_http_connection_set_time_limit(
+      struct http_connection_t *conn, unsigned ms)
+{
+   conn->time_limit_ms = ms;
+}
+
 void net_http_connection_set_headers(
       struct http_connection_t *conn, const char *headers)
 {
@@ -1613,6 +1657,9 @@ struct http_t *net_http_new(struct http_connection_t *conn)
 
    state->moved_at  = cpu_features_get_time_usec();
    state->polled_at = state->moved_at;
+   if (conn->time_limit_ms)
+      state->deadline = state->moved_at
+         + (retro_time_t)conn->time_limit_ms * 1000;
 
    return state;
 }
@@ -1789,157 +1836,216 @@ static bool net_http_new_socket(struct http_t *state)
    return true;
 }
 
-static bool net_http_connect(struct http_t *state)
+/* The address @conn is on, among those its host resolved to; NULL when
+ * the list no longer has it. */
+static struct addrinfo *net_http_conn_address(
+      const struct conn_pool_entry *conn, struct addrinfo *addr)
 {
-   struct addrinfo *addr = NULL, *next_addr = NULL;
-   struct conn_pool_entry *conn = state->conn;
-   struct dns_cache_entry *dns_entry;
-   bool connected = false;
-#ifdef HAVE_SSL
-   bool timeout          = true;
-#endif
-
-   /* The cache is the driving thread's alone, so addr stays valid for
-    * the whole connect: nothing else can expire the entry meanwhile.
-    * (It used to be pinned with a user count, because another transfer
-    * on another thread could run the expiry sweep mid-connect.) */
-   dns_entry = state->isolated ? NULL : net_http_dns_cache_find(
-         state->request.domain, state->request.port);
-   addr = state->isolated ? state->private_addr : (dns_entry ? dns_entry->addr : NULL);
-   /* Normally populated by net_http_new_socket() just above, but the
-    * entry can expire between the two calls, so this is not the
-    * "big bug" the old comment claimed -- it is reachable, and
-    * dereferencing NULL here crashed. */
-   if (!addr)
-   {
-      net_http_log_transport_state(state, "connect_missing_dns_entry", -1);
-      state->err = true;
-      return false;
-   }
-
+   unsigned n = conn->address;
    /* Start at the address the socket was created for: earlier ones are
-    * of a family socket() refused.  An entry that expired and was
-    * re-resolved in between may not list that family at all, which is
-    * a failed connect like any other. */
-   if (conn)
+    * of a family socket() refused. */
+   while (addr && addr->ai_family != conn->family)
+      addr = addr->ai_next;
+   while (addr && n--)
+      addr = addr->ai_next;
+   return addr;
+}
+
+/* Closes the socket @conn could not be opened on and makes one for the
+ * next address after @addr; false when none is left. */
+static bool net_http_conn_next(struct conn_pool_entry *conn,
+      struct addrinfo *addr)
+{
+   struct addrinfo *next = addr;
+#ifdef HAVE_SSL
+   if (conn->ssl_ctx)
    {
-      while (addr && addr->ai_family != conn->family)
-         addr = addr->ai_next;
-      if (!addr && conn->fd >= 0)
-      {
-         socket_close(conn->fd);
-         conn->fd = -1;
-      }
-   }
-
-#ifndef HAVE_SSL
-   if (state->ssl)
-      goto release;
-#else
-   if (state->ssl)
-   {
-      /* The TLS layer gets the host as a server name, so an IPv6
-       * literal goes without the brackets the URL and the Host header
-       * need; the backend then checks the certificate against the
-       * address rather than as a name. */
-      char        tls_host[256];
-      const char *tls_host_src = state->request.domain;
-      size_t      dl           = strlen(tls_host_src);
-      if (     tls_host_src[0] == '[' && dl > 2 && tls_host_src[dl - 1] == ']'
-            && dl - 2 < sizeof(tls_host))
-      {
-         memcpy(tls_host, tls_host_src + 1, dl - 2);
-         tls_host[dl - 2] = '\0';
-      }
-      else
-         strlcpy(tls_host, tls_host_src, sizeof(tls_host));
-      if (!conn)
-      {
-         net_http_log_transport_state(state, "connect_missing_dns_or_conn", -1);
-         goto release;
-      }
-      for (next_addr = addr; next_addr && conn->fd >= 0;
-            conn->fd = net_http_socket_next(&next_addr))
-      {
-         if (!(conn->ssl_ctx = ssl_socket_init(conn->fd, tls_host)))
-         {
-            net_http_log_transport_state(state, "ssl_init_failed", -1);
-            socket_close(conn->fd);
-            break;
-         }
-         if (state->tls)
-         {
-            /* settings only the built-in client takes */
-#ifdef HAVE_RETROSSL
-            if (ssl_socket_retro_configure(conn->ssl_ctx, state->tls) != 0)
-#endif
-            {
-               net_http_log_transport_state(state, "ssl_config_failed", -1);
-               ssl_socket_free(conn->ssl_ctx);
-               conn->ssl_ctx = NULL;
-               socket_close(conn->fd);
-               break;
-            }
-         }
-
-         /* TODO: Properly figure out what's going wrong when the newer
-          timeout/poll code interacts with mbed and winsock
-          https://github.com/libretro/RetroArch/issues/14742 */
-
-         /* Temp fix, don't use new timeout/poll code for cheevos http requests */
-         timeout = true;
-#if defined(_WIN32) && !defined(HAVE_RETROSSL)
-         if (!strcmp(state->request.domain, "retroachievements.org"))
-            timeout = false;
-#endif
-
-         if (ssl_socket_connect(conn->ssl_ctx, next_addr, timeout, true) < 0)
-         {
-            if (!state->fail_stage)
-               state->fail_code = ssl_socket_last_error(conn->ssl_ctx);
-            net_http_log_transport_state(state, "ssl_connect_failed", -1);
-            ssl_socket_close(conn->ssl_ctx);
-            ssl_socket_free(conn->ssl_ctx);
-            conn->ssl_ctx = NULL;
-         }
-         else
-         {
-            conn->connected = true;
-            connected = true;
-            goto release;
-         }
-      }
-      conn->fd    = -1; /* already closed */
-      net_http_conn_pool_remove(conn);
-      state->conn = NULL;
-      state->err  = true;
-      goto release;
+      ssl_socket_close(conn->ssl_ctx); /* closes the socket too */
+      ssl_socket_free(conn->ssl_ctx);
+      conn->ssl_ctx = NULL;
    }
    else
 #endif
+      socket_close(conn->fd);
+   conn->fd         = net_http_socket_next(&next);
+   conn->opening    = NET_HTTP_OPENING_NONE;
+   for (; addr && addr != next; addr = addr->ai_next)
+      conn->address++;
+   return conn->fd >= 0;
+}
+
+#ifdef HAVE_SSL
+/* The TLS layer for the connection just accepted. */
+static bool net_http_conn_tls_new(struct http_t *state)
+{
+   struct conn_pool_entry *conn = state->conn;
+   /* The TLS layer gets the host as a server name, so an IPv6
+    * literal goes without the brackets the URL and the Host header
+    * need; the backend then checks the certificate against the
+    * address rather than as a name. */
+   char        tls_host[256];
+   const char *tls_host_src = state->request.domain;
+   size_t      dl           = strlen(tls_host_src);
+   if (     tls_host_src[0] == '[' && dl > 2 && tls_host_src[dl - 1] == ']'
+         && dl - 2 < sizeof(tls_host))
    {
-      for (next_addr = addr; next_addr && conn->fd >= 0;
-            conn->fd = net_http_socket_next(&next_addr))
+      memcpy(tls_host, tls_host_src + 1, dl - 2);
+      tls_host[dl - 2] = '\0';
+   }
+   else
+      strlcpy(tls_host, tls_host_src, sizeof(tls_host));
+   if (!(conn->ssl_ctx = ssl_socket_init(conn->fd, tls_host)))
+   {
+      net_http_log_transport_state(state, "ssl_init_failed", -1);
+      return false;
+   }
+   if (state->tls)
+   {
+      /* settings only the built-in client takes */
+#ifdef HAVE_RETROSSL
+      if (ssl_socket_retro_configure(conn->ssl_ctx, state->tls) != 0)
+#endif
       {
-         if (socket_connect_with_timeout(conn->fd, next_addr, 5000))
+         net_http_log_transport_state(state, "ssl_config_failed", -1);
+         return false;
+      }
+   }
+   return true;
+}
+#endif
+
+/* Opens the connection, a step per call: nothing here waits for the
+ * peer, so a host that does not answer holds up neither the other
+ * transfers of the thread nor the exit that waits for that thread.
+ * net_http_wait() waits for what the socket is left waiting on.
+ *
+ * An address has NET_HTTP_CONNECT_TIMEOUT to accept the connection, and
+ * SSL_SOCKET_IO_TIMEOUT_MS for the whole of the TLS handshake. All of
+ * them together have NET_HTTP_STALL_TIMEOUT: moving on to another
+ * address, or from the one to the other, is not the transfer moving.
+ *
+ * Returns false once every address has failed; the connection is gone
+ * then. True otherwise, with conn->connected set when it is open. */
+static bool net_http_connect(struct http_t *state)
+{
+   struct addrinfo *list, *addr;
+   struct conn_pool_entry *conn = state->conn;
+   /* The cache is the driving thread's alone, so addr stays valid for
+    * the whole call: nothing else can expire the entry meanwhile.
+    * (It used to be pinned with a user count, because another transfer
+    * on another thread could run the expiry sweep mid-connect.) */
+   struct dns_cache_entry *dns_entry = state->isolated ? NULL
+      : net_http_dns_cache_find(state->request.domain, state->request.port);
+
+#ifndef HAVE_SSL
+   if (state->ssl)
+      return false;
+#endif
+   if (!conn)
+   {
+      net_http_log_transport_state(state, "connect_missing_conn", -1);
+      return false;
+   }
+
+   list = state->isolated ? state->private_addr
+      : (dns_entry && net_http_dns_entry_valid(dns_entry) ? dns_entry->addr : NULL);
+   addr = net_http_conn_address(conn, list);
+
+   conn->wait_read  = false;
+   conn->wait_write = false;
+
+   for (;;)
+   {
+      int          result = SOCKET_CONNECT_ERROR;
+      retro_time_t now    = cpu_features_get_time_usec();
+
+#ifdef HAVE_SSL
+      if (conn->opening == NET_HTTP_OPENING_TLS)
+      {
+         result = ssl_socket_handshake_step(conn->ssl_ctx,
+               &conn->wait_read, &conn->wait_write);
+         if (result > 0)
          {
             conn->connected = true;
-            connected = true;
-            goto release;
+            return true;
          }
-
-         net_http_note_socket_error(state);
-         net_http_log_transport_state(state, "socket_connect_failed", -1);
-         socket_close(conn->fd);
+         if (!result)
+         {
+            /* Neither: it has more to do before it waits */
+            if (!conn->wait_read && !conn->wait_write)
+               continue;
+            if (now <= conn->open_until)
+               return true;
+         }
+         if (!state->fail_stage)
+            state->fail_code = result ? ssl_socket_last_error(conn->ssl_ctx)
+               : net_http_timeout_error();
+         net_http_log_transport_state(state,
+               result ? "ssl_connect_failed" : "ssl_connect_timeout", -1);
       }
-      conn->fd    = -1; /* already closed */
-      net_http_conn_pool_remove(conn);
-      state->conn = NULL;
-      state->err  = true;
-      goto release;
+      else
+#endif
+      {
+         if (conn->opening == NET_HTTP_OPENING_TCP)
+            result = socket_connect_step(conn->fd, addr);
+         /* The entry can expire between the calls that made the socket
+          * and this one, so there may be no address to connect to. */
+         else if (addr)
+         {
+            conn->opening    = NET_HTTP_OPENING_TCP;
+            conn->open_until = now + NET_HTTP_CONNECT_TIMEOUT;
+            result           = socket_connect_begin(conn->fd, addr);
+         }
+         else
+            net_http_log_transport_state(state, "connect_missing_dns_entry", -1);
+
+         if (result == SOCKET_CONNECT_PENDING && now <= conn->open_until)
+         {
+            conn->wait_write = true;
+            return true;
+         }
+         if (result == SOCKET_CONNECT_READY)
+         {
+#ifdef HAVE_SSL
+            if (conn->ssl)
+            {
+               if (net_http_conn_tls_new(state))
+               {
+                  conn->opening    = NET_HTTP_OPENING_TLS;
+                  conn->open_until = now
+                     + (retro_time_t)SSL_SOCKET_IO_TIMEOUT_MS * 1000;
+                  continue;
+               }
+               /* the next address would not go any better */
+               addr = NULL;
+            }
+            else
+#endif
+            {
+               conn->connected = true;
+               return true;
+            }
+         }
+         else
+         {
+            if (result != SOCKET_CONNECT_PENDING)
+               net_http_note_socket_error(state);
+            else if (!state->fail_stage)
+               state->fail_code = net_http_timeout_error();
+            net_http_log_transport_state(state, "socket_connect_failed", -1);
+         }
+      }
+
+      if (!net_http_conn_next(conn, addr))
+      {
+         conn->fd    = -1; /* already closed */
+         net_http_conn_pool_remove(conn);
+         state->conn = NULL;
+         state->err  = true;
+         return false;
+      }
+      addr = net_http_conn_address(conn, list);
    }
-release:
-   return connected;
 }
 
 /**
@@ -3603,7 +3709,15 @@ bool net_http_wait(struct http_t *state, int timeout_ms)
    if (state->conn->fd < 0)
       return true;
 
-   if (state->conn->connected && state->request_sent)
+   if (!state->conn->connected)
+   {
+      rd = state->conn->wait_read;
+      wr = state->conn->wait_write;
+      /* A socket just made: the next call starts connecting it */
+      if (!rd && !wr)
+         return true;
+   }
+   else if (state->request_sent)
    {
       rd = true;
 #ifdef HAVE_RETROSSL
@@ -3638,7 +3752,11 @@ static bool net_http_stalled(struct http_t *state)
       | (state->redirects               << 12);
 
    if (now - state->polled_at > NET_HTTP_STALL_POLL_GAP)
+   {
       state->moved_at += now - state->polled_at;
+      if (state->deadline)
+         state->deadline += now - state->polled_at;
+   }
    state->polled_at = now;
 
    if (     rx    != state->moved_rx
@@ -3670,9 +3788,12 @@ bool net_http_update_budget(struct http_t *state,
    if (!state || state->err)
       return true;
 
-   if (net_http_stalled(state))
+   if (     net_http_stalled(state)
+         || (state->deadline && state->polled_at > state->deadline))
    {
-      net_http_log_transport_state(state, "stalled", -1);
+      net_http_log_transport_state(state,
+            (state->deadline && state->polled_at > state->deadline)
+            ? "time_limit" : "stalled", -1);
       if (state->conn)
          net_http_conn_pool_remove(state->conn);
       state->conn             = NULL;
