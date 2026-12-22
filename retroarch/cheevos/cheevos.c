@@ -1756,6 +1756,9 @@ static void rcheevos_client_login_callback(int result,
       {
          /* expired token, clear it out */
          settings->arrays.cheevos_token[0] = '\0';
+#ifdef HAVE_CONFIGFILE
+         config_save_cheevos_account();
+#endif
 
          /* the server message says to log in again. RetroArch doesn't really
             have a login form, so use a custom message (that's translated) to
@@ -1780,9 +1783,17 @@ static void rcheevos_client_login_callback(int result,
       if (user->token[0])
       {
          /* store the token, clear the password */
+#ifdef HAVE_CONFIGFILE
+         bool changed = settings->arrays.cheevos_password[0]
+            || !string_is_equal(settings->arrays.cheevos_token, user->token);
+#endif
          strlcpy(settings->arrays.cheevos_token, user->token,
             sizeof(settings->arrays.cheevos_token));
          settings->arrays.cheevos_password[0] = '\0';
+#ifdef HAVE_CONFIGFILE
+         if (changed)
+            config_save_cheevos_account();
+#endif
       }
       else
       {

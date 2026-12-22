@@ -1862,6 +1862,12 @@ bool config_save_autoconf_profile(const char *device_name, unsigned user);
  **/
 bool config_save_file(const char *path);
 
+#ifdef HAVE_CONFIGFILE
+/* Writes the RetroAchievements account to the credentials file at once,
+ * for a session that may not end cleanly. */
+bool config_save_cheevos_account(void);
+#endif
+
 #if defined(HAVE_KEYCHAIN) && defined(HAVE_CRYPTO) && defined(HAVE_CONFIGFILE)
 /* After a keychain unlock: open the credentials sealed on another
  * machine and put them into the running settings. Returns how many. */

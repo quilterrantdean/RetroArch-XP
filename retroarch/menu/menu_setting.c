@@ -13773,10 +13773,16 @@ static void general_write_handler(rarch_setting_t *setting)
          /* When changing the username, clear out the password and token */
          settings->arrays.cheevos_password[0] = '\0';
          settings->arrays.cheevos_token[0]    = '\0';
+#ifdef HAVE_CONFIGFILE
+         config_save_cheevos_account();
+#endif
          break;
       case MENU_ENUM_LABEL_CHEEVOS_PASSWORD:
          /* When changing the password, clear out the token */
          settings->arrays.cheevos_token[0] = '\0';
+#ifdef HAVE_CONFIGFILE
+         config_save_cheevos_account();
+#endif
          break;
       case MENU_ENUM_LABEL_CHEEVOS_UNLOCK_SOUND_ENABLE:
 #ifdef HAVE_AUDIOMIXER

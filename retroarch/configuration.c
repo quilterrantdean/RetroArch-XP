@@ -10961,6 +10961,76 @@ static bool config_save_credentials(
    return ret;
 }
 
+/* Whether one of the config files in @list, with '|' between them, sets
+ * the RetroAchievements account. */
+static bool config_files_set_cheevos_account(const char *list)
+{
+   char *path;
+   char *paths;
+   bool found = false;
+
+   if (string_is_empty(list))
+      return false;
+   if (!(paths = strdup(list)))
+      return true;
+   for (path = paths; path && *path && !found;)
+   {
+      config_file_t *conf;
+      char *next = strchr(path, '|');
+      if (next)
+         *next++ = '\0';
+      if ((conf = config_file_new_from_path_to_string(path)))
+      {
+         found =   config_get_entry(conf, "cheevos_username")
+                || config_get_entry(conf, "cheevos_password")
+                || config_get_entry(conf, "cheevos_token");
+         config_file_free(conf);
+      }
+      path = next;
+   }
+   free(paths);
+   return found;
+}
+
+/**
+ * config_save_cheevos_account:
+ *
+ * Writes the RetroAchievements account to the credentials file now, not
+ * with the rest of the configuration at exit. An account entered or a
+ * token received in a session that is then killed, or that crashes,
+ * would otherwise be gone, and a token the server refused would be back.
+ *
+ * Nothing is written with config_save_on_exit off, when what goes to disk
+ * is the user's to say, nor while an appended or override config sets the
+ * account: that one is not the main configuration's.
+ *
+ * Returns: true (1) on success, otherwise returns false (0).
+ **/
+bool config_save_cheevos_account(void)
+{
+   settings_t *settings = config_st;
+   struct config_array_setting account[3];
+
+   if (     !settings
+         || !settings->bools.config_save_on_exit
+         || config_files_set_cheevos_account(path_get(RARCH_PATH_CONFIG_APPEND))
+         || config_files_set_cheevos_account(path_get(RARCH_PATH_CONFIG_OVERRIDE)))
+      return false;
+
+   memset(account, 0, sizeof(account));
+   account[0].ident = "cheevos_username";
+   account[0].ptr   = settings->arrays.cheevos_username;
+   account[0].flags = CFG_BOOL_FLG_SENSITIVE;
+   account[1].ident = "cheevos_password";
+   account[1].ptr   = settings->arrays.cheevos_password;
+   account[1].flags = CFG_BOOL_FLG_SENSITIVE;
+   account[2].ident = "cheevos_token";
+   account[2].ptr   = settings->arrays.cheevos_token;
+   account[2].flags = CFG_BOOL_FLG_SENSITIVE;
+   /* The other credentials in the file stay as they are */
+   return config_save_credentials(NULL, account, ARRAY_SIZE(account), NULL, 0);
+}
+
 /**
  * config_save_file:
  * @path            : Path that shall be written to.

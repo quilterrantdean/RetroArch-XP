@@ -161,9 +161,13 @@ static bool keychain_load_or_create_salt(const char *path, uint8_t *salt)
    char    hex[KEYCHAIN_SALT_SIZE * 2 + 2];
    unsigned i;
 
-   if (path_is_valid(path)
-         && filestream_read_file(path, &buf, &blen) && buf
-         && blen >= (int64_t)(KEYCHAIN_SALT_SIZE * 2))
+   /* A key file that is there but cannot be read, for now or for good, is
+    * not replaced: whatever was sealed with it could never be opened. */
+   if (     path_is_valid(path)
+         && (!filestream_read_file(path, &buf, &blen) || !buf))
+      return false;
+
+   if (buf && blen >= (int64_t)(KEYCHAIN_SALT_SIZE * 2))
    {
       const char *p = (const char*)buf;
       bool ok = true;
@@ -191,7 +195,9 @@ static bool keychain_load_or_create_salt(const char *path, uint8_t *salt)
       sprintf(hex + 2 * i, "%02x", salt[i]);
    hex[KEYCHAIN_SALT_SIZE * 2]     = '\n';
    hex[KEYCHAIN_SALT_SIZE * 2 + 1] = '\0';
-   if (!filestream_write_file(path, hex, KEYCHAIN_SALT_SIZE * 2 + 1))
+   /* Whole or not at all: a file cut short here would pass for no key,
+    * and be replaced, once credentials were sealed with it */
+   if (!filestream_write_file_atomic(path, hex, KEYCHAIN_SALT_SIZE * 2 + 1))
       return false;
    path_set_private(path);
    return true;
