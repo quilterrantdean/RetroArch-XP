@@ -93,6 +93,8 @@ jobs:
           open(p, 'w').write(s)
           print('traces injectados OK')
           PYEOF
+          printf '\nCFLAGS += -gstabs\nCXXFLAGS += -gstabs\n' >> cores/snes9x/libretro/Makefile
+          sed -i 's/-static-libstdc++ -s -Wl/-static-libstdc++ -Wl/' cores/snes9x/libretro/Makefile
           COMMIT="$(cat cores/snes9x.upstream)"
           make -C cores/snes9x/libretro -f Makefile -j"$(nproc)" \
             platform=win \
@@ -171,7 +173,7 @@ jobs:
           cp ra/retroarch.exe pkg/
           cp sn/snes9x_libretro.dll pkg/cores/
           cat > probe.py <<'PYEOF'
-          import importlib.util, os, shutil, socket, subprocess, tempfile, time, traceback
+          import importlib.util, os, re, shutil, socket, subprocess, tempfile, time, traceback
 
           DIAG = []
           tmp = None
@@ -256,14 +258,27 @@ jobs:
                       texto = g.stdout + g.stderr
                   except Exception as e:
                       texto = 'gdb falhou: %r' % (e,)
-                  frames = []
-                  for l in texto.splitlines():
-                      ls = l.strip()
-                      if ('snes9x' in ls or 'xp_' in ls or ls.startswith('#0')
-                              or ls.startswith('#1') or ls.startswith('#2')
-                              or ls.startswith('Thread ')):
-                          frames.append(ls)
-                  DIAG.append('STACK>>' + '||'.join(frames[:24])[:1700])
+                  DIAG.append('LOGLINES %d last=%s' % (len(linhas), linhas[-1].strip()[:80] if linhas else ''))
+                  threads = []
+                  partes = re.split(r'(?m)^(Thread \d+ .*)$', texto)
+                  for i in range(1, len(partes), 2):
+                      cab = partes[i].strip()
+                      corpo = [l.strip() for l in partes[i+1].splitlines() if l.strip().startswith('#')]
+                      pontos = 0
+                      for fr in corpo:
+                          if 'snes9x' in fr or 'xp_' in fr:
+                              pontos += 10
+                          if 'gthr' in fr or 'cond' in fr.lower() or '__once' in fr or '__cxa' in fr:
+                              pontos += 5
+                      if 'retroarch.exe' in cab:
+                          pontos += 3
+                      threads.append((pontos, cab, corpo))
+                  threads.sort(key=lambda t: -t[0])
+                  linhas_stack = []
+                  for pontos, cab, corpo in threads[:3]:
+                      linhas_stack.append(cab)
+                      linhas_stack.extend(corpo[:10])
+                  DIAG.append('STACK>>' + '||'.join(linhas_stack)[:1700])
           except Exception:
               DIAG.append('EXC>>' + traceback.format_exc(limit=3).replace('\\n', ' @@ '))
           finally:
