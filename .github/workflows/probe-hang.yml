@@ -171,104 +171,119 @@ jobs:
           cp ra/retroarch.exe pkg/
           cp sn/snes9x_libretro.dll pkg/cores/
           cat > probe.py <<'PYEOF'
-          import importlib.util, os, shutil, socket, subprocess, tempfile, time
+          import importlib.util, os, shutil, socket, subprocess, tempfile, time, traceback
 
-          spec = importlib.util.spec_from_file_location('tp', 'scripts/testar_pacote.py')
-          tp = importlib.util.module_from_spec(spec); spec.loader.exec_module(tp)
-
-          tmp = tempfile.mkdtemp()
-          pasta = os.path.join(tmp, 'RetroArch')
-          shutil.copytree('pkg', pasta)
-          sfc = os.path.join(tmp, 'teste.sfc')
-          open(sfc, 'wb').write(tp.rom_super_nintendo())
-          os.environ.update(DISPLAY=':98', WINEDEBUG='-all', LIBGL_ALWAYS_SOFTWARE='1',
-                            WINEARCH='win32', WINEPREFIX=os.path.join(tmp, 'wine'))
-          xvfb = subprocess.Popen(['Xvfb', ':98', '-screen', '0', '1024x768x24', '-nolisten', 'tcp'],
-                                  stderr=subprocess.DEVNULL)
-          time.sleep(2)
-          subprocess.run(['wineboot', '-i'], timeout=240, check=True)
-          cfg = os.path.join(pasta, 'teste.cfg')
-          with open(cfg, 'w') as f:
-              for k, v in {'video_driver': 'd3d8', 'video_fullscreen': 'true',
-                           'video_windowed_fullscreen': 'true', 'video_vsync': 'true',
-                           'video_filter': ':\\filters\\video\\Scanline2x.filt',
-                           'menu_driver': 'rgui', 'rgui_show_start_screen': 'false',
-                           'menu_enable_widgets': 'false', 'video_font_enable': 'false',
-                           'audio_driver': 'null', 'audio_enable': 'false',
-                           'input_joypad_driver': 'null', 'pause_nonactive': 'false',
-                           'quit_press_twice': 'false', 'config_save_on_exit': 'false',
-                           'network_cmd_enable': 'true',
-                           'network_cmd_port': '55359'}.items():
-                  f.write('%s = "%s"\n' % (k, v))
-          ra = subprocess.Popen(['wine', 'retroarch.exe', '--config', 'teste.cfg', '--verbose',
-                                 '-L', 'cores\\snes9x_libretro.dll', 'Z:' + sfc],
-                                cwd=pasta, stdout=open(cfg + '.log', 'w'), stderr=subprocess.STDOUT)
-          print('RESULTADO ra pid =', ra.pid, flush=True)
-
-          def status():
-              try:
-                  s = socket.create_connection(('127.0.0.1', 55359), timeout=2)
-                  s.sendall(b'GET_STATUS\n'); r = s.recv(200).decode(errors='replace'); s.close()
-                  return r.strip()
-              except OSError:
-                  return ''
-
-          ok = False
-          for i in range(25):
-              time.sleep(1)
-              if 'PLAYING' in status():
-                  print('RESULTADO PLAYING', flush=True); ok = True; break
-              if ra.poll() is not None:
-                  print('RESULTADO saiu com', ra.returncode, flush=True); break
-          else:
-              print('RESULTADO pendurado', flush=True)
-          if ok:
-              try:
-                  s = socket.create_connection(('127.0.0.1', 55359), timeout=2); s.sendall(b'QUIT\n'); s.close()
-              except OSError:
-                  pass
-              time.sleep(3)
-          if not ok and ra.poll() is None:
-              time.sleep(1)
-              try:
-                  linhas = open(cfg + '.log', errors='replace').readlines()
-              except OSError:
-                  linhas = []
-              traces = [l.rstrip('\r\n') for l in linhas
-                        if 'XPINIT' in l or 'XPSLEEP' in l or 'XPWAKE' in l or 'XPGETTID' in l]
-              print('RESULTADO TRACES>>' + '|'.join(traces[-8:]), flush=True)
-              subprocess.run(['sudo', 'sysctl', '-w', 'kernel.yama.ptrace_scope=0'],
-                             capture_output=True)
-              try:
-                  g = subprocess.run(['timeout', '100', 'sudo', 'gdb', '-batch', '-p', str(ra.pid),
-                                      '-ex', 'set pagination off',
-                                      '-ex', 'set debuginfod enabled off',
-                                      '-ex', 'thread apply all bt 10',
-                                      '-ex', 'detach', '-ex', 'quit'],
-                                     capture_output=True, text=True, errors='replace', timeout=130)
-                  texto = g.stdout + g.stderr
-              except Exception as e:
-                  texto = 'gdb falhou: %r' % (e,)
-              frames = []
-              for l in texto.splitlines():
-                  ls = l.strip()
-                  if ('snes9x' in ls or 'xp_' in ls or ls.startswith('#0')
-                          or ls.startswith('#1') or ls.startswith('Thread ')):
-                      frames.append(ls)
-              print('RESULTADO STACK>>' + '||'.join(frames[:26])[:1900], flush=True)
-          if ra.poll() is None:
-              ra.kill()
-              try:
-                  ra.wait(timeout=5)
-              except subprocess.TimeoutExpired:
-                  pass
+          DIAG = []
+          tmp = None
+          xvfb = None
+          ra = None
           try:
-              subprocess.run(['wineserver', '-k'], timeout=10)
+              spec = importlib.util.spec_from_file_location('tp', 'scripts/testar_pacote.py')
+              tp = importlib.util.module_from_spec(spec); spec.loader.exec_module(tp)
+              tmp = tempfile.mkdtemp()
+              pasta = os.path.join(tmp, 'RetroArch')
+              shutil.copytree('pkg', pasta)
+              sfc = os.path.join(tmp, 'teste.sfc')
+              open(sfc, 'wb').write(tp.rom_super_nintendo())
+              os.environ.update(DISPLAY=':98', WINEDEBUG='-all', LIBGL_ALWAYS_SOFTWARE='1',
+                                WINEARCH='win32', WINEPREFIX=os.path.join(tmp, 'wine'))
+              xvfb = subprocess.Popen(['Xvfb', ':98', '-screen', '0', '1024x768x24', '-nolisten', 'tcp'],
+                                      stderr=subprocess.DEVNULL)
+              time.sleep(2)
+              try:
+                  subprocess.run(['wineboot', '-i'], timeout=240)
+              except Exception as e:
+                  DIAG.append('wineboot: %r' % (e,))
+              cfg = os.path.join(pasta, 'teste.cfg')
+              with open(cfg, 'w') as f:
+                  for k, v in {'video_driver': 'd3d8', 'video_fullscreen': 'true',
+                               'video_windowed_fullscreen': 'true', 'video_vsync': 'true',
+                               'video_filter': ':\\\\filters\\\\video\\\\Scanline2x.filt',
+                               'menu_driver': 'rgui', 'rgui_show_start_screen': 'false',
+                               'menu_enable_widgets': 'false', 'video_font_enable': 'false',
+                               'audio_driver': 'null', 'audio_enable': 'false',
+                               'input_joypad_driver': 'null', 'pause_nonactive': 'false',
+                               'quit_press_twice': 'false', 'config_save_on_exit': 'false',
+                               'network_cmd_enable': 'true',
+                               'network_cmd_port': '55359'}.items():
+                      f.write('%s = "%s"\\n' % (k, v))
+              ra = subprocess.Popen(['wine', 'retroarch.exe', '--config', 'teste.cfg', '--verbose',
+                                     '-L', 'cores\\\\snes9x_libretro.dll', 'Z:' + sfc],
+                                    cwd=pasta, stdout=open(cfg + '.log', 'w'), stderr=subprocess.STDOUT)
+              DIAG.append('launched pid=%s' % ra.pid)
+
+              def status():
+                  try:
+                      s = socket.create_connection(('127.0.0.1', 55359), timeout=2)
+                      s.sendall(b'GET_STATUS\\n'); r = s.recv(200).decode(errors='replace'); s.close()
+                      return r.strip()
+                  except OSError:
+                      return ''
+
+              ok = False
+              for i in range(25):
+                  time.sleep(1)
+                  if 'PLAYING' in status():
+                      DIAG.append('PLAYING'); ok = True; break
+                  if ra.poll() is not None:
+                      DIAG.append('exited %s' % ra.returncode); break
+              else:
+                  DIAG.append('hung')
+              if ok:
+                  try:
+                      s = socket.create_connection(('127.0.0.1', 55359), timeout=2); s.sendall(b'QUIT\\n'); s.close()
+                  except OSError:
+                      pass
+                  time.sleep(3)
+              if not ok and ra.poll() is None:
+                  time.sleep(1)
+                  try:
+                      linhas = open(cfg + '.log', errors='replace').readlines()
+                  except OSError:
+                      linhas = []
+                  traces = [l.rstrip('\\r\\n') for l in linhas
+                            if 'XPINIT' in l or 'XPSLEEP' in l or 'XPWAKE' in l or 'XPGETTID' in l]
+                  DIAG.append('TRACES>>' + '|'.join(traces[-8:]))
+                  subprocess.run(['sudo', 'sysctl', '-w', 'kernel.yama.ptrace_scope=0'],
+                                 capture_output=True)
+                  try:
+                      g = subprocess.run(['timeout', '80', 'sudo', 'gdb', '-batch', '-p', str(ra.pid),
+                                          '-ex', 'set pagination off',
+                                          '-ex', 'set debuginfod enabled off',
+                                          '-ex', 'thread apply all bt 8',
+                                          '-ex', 'detach', '-ex', 'quit'],
+                                         capture_output=True, text=True, errors='replace', timeout=100)
+                      texto = g.stdout + g.stderr
+                  except Exception as e:
+                      texto = 'gdb falhou: %r' % (e,)
+                  frames = []
+                  for l in texto.splitlines():
+                      ls = l.strip()
+                      if ('snes9x' in ls or 'xp_' in ls or ls.startswith('#0')
+                              or ls.startswith('#1') or ls.startswith('#2')
+                              or ls.startswith('Thread ')):
+                          frames.append(ls)
+                  DIAG.append('STACK>>' + '||'.join(frames[:24])[:1700])
           except Exception:
-              pass
-          xvfb.terminate()
-          shutil.rmtree(tmp, ignore_errors=True)          PYEOF
-          python3 probe.py 2>&1 | tee probe-out.txt
+              DIAG.append('EXC>>' + traceback.format_exc(limit=3).replace('\\n', ' @@ '))
+          finally:
+              print('RESULTADO DIAG>>' + ' ## '.join(DIAG)[:1900], flush=True)
+              try:
+                  if ra is not None and ra.poll() is None:
+                      ra.kill()
+                      ra.wait(timeout=5)
+              except Exception:
+                  pass
+              try:
+                  subprocess.run(['wineserver', '-k'], timeout=10)
+              except Exception:
+                  pass
+              if xvfb is not None:
+                  xvfb.terminate()
+              if tmp is not None:
+                  shutil.rmtree(tmp, ignore_errors=True)
+          PYEOF
+          python3 probe.py 2>&1 | tee probe-out.txt || true
         shell: bash
 
       - name: Stacks em anotacoes
