@@ -121,7 +121,17 @@ static BOOL xp_cv_wake(xp_condition_variable_t *cond, LONG count)
       return TRUE;
    if (count > waiters)
       count = waiters;
-   return ReleaseSemaphore(state->semaphore, count, NULL);
+   /* Libertar em blocos: se o semaforo estiver perto do maximo, um
+    * ReleaseSemaphore gigante falha por inteiro e nao deposita token
+    * nenhum; assim deposita-se o que couber. */
+   while (count > 0)
+   {
+      LONG chunk = count > 1024 ? 1024 : count;
+      if (!ReleaseSemaphore(state->semaphore, chunk, NULL))
+         break;
+      count -= chunk;
+   }
+   return TRUE;
 }
 
 static BOOL xp_impl_WakeConditionVariable(xp_condition_variable_t *cond)
