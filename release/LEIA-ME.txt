@@ -1,0 +1,34 @@
+RetroArch para Windows XP SP3 (32 bits)
+Compilado para Pentium 4 HT Prescott e GeForce FX 5200
+
+INSTALAR
+  Extrai tudo para uma pasta, por exemplo C:\RetroArch, e abre retroarch.exe.
+
+ACTUALIZAR
+  Extrai por cima da pasta do RetroArch que já tens. O pacote não traz
+  retroarch.cfg, por isso a tua configuração, os saves e os states ficam como estão.
+  Se escolheste outras pastas nas definições, copia para lá o conteúdo de cores,
+  info, filters e assets.
+
+VÍDEO
+  Numa instalação nova o driver de vídeo é o gl. Para usar o Direct3D 8:
+  Settings > Drivers > Video > d3d8, e volta a abrir o RetroArch.
+  Os filtros estão em Settings > Video > Video Filter.
+
+CORES INCLUÍDOS
+  gpSP              Game Boy Advance, o mais rápido (recompilador dinâmico)
+  mGBA              Game Boy, Game Boy Color e Game Boy Advance, mais fiel
+  Genesis Plus GX   Mega Drive, Mega-CD, Master System, Game Gear e SG-1000
+  Snes9x            Super Nintendo
+
+  A Mega-CD precisa das BIOS na pasta system. Não vêm no pacote.
+
+RETROACHIEVEMENTS
+  A conta fica guardada logo que o login é aceite, em retroarch-keychain.cfg e
+  retroarch-keychain.key. Se copiares a pasta para outro computador, volta a
+  escrever o utilizador e a palavra-passe.
+
+LICENÇAS
+  Estão na pasta licencas. O Snes9x, o Genesis Plus GX e os sons do RetroArch não
+  podem ser usados comercialmente.
+  Código fonte: https://github.com/quilterrantdean/RetroArch-XP

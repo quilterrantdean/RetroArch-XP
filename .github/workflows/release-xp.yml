@@ -1,0 +1,92 @@
+name: Release Windows XP (Prescott)
+
+# Compila o RetroArch e os quatro cores, junta-os num pacote pronto a usar e arranca-o no
+# Wine. O pacote fica no artefacto RetroArch-XP. Com uma tag v*, sai tambem em Releases:
+#
+#   git tag v1.0 && git push origin v1.0
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  retroarch:
+    uses: ./.github/workflows/build-windows-xp.yml
+  cores:
+    uses: ./.github/workflows/build-cores-xp.yml
+  mgba:
+    uses: ./.github/workflows/build-mgba-xp.yml
+
+  pacote:
+    needs: [retroarch, cores, mgba]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artefactos
+
+      - name: Montar o pacote
+        run: |
+          P=RetroArch-XP
+          mkdir -p $P/cores $P/info $P/filters/video $P/filters/audio $P/licencas
+          cp artefactos/RetroArch-Windows-XP-Prescott/retroarch.exe $P/
+          for c in gpsp mgba genesis_plus_gx snes9x; do
+            cp "artefactos/core-$c-xp/${c}_libretro.dll" $P/cores/
+            cp "release/info/${c}_libretro.info" $P/info/
+          done
+          cp -r release/assets $P/
+          cp retroarch/gfx/video_filters/*.filt $P/filters/video/
+          cp retroarch/libretro-common/audio/dsp_filters/*.dsp $P/filters/audio/
+          cp retroarch/COPYING $P/licencas/RetroArch.txt
+          cp cores/gpsp/COPYING $P/licencas/gpSP.txt
+          cp cores/mgba/LICENSE $P/licencas/mGBA.txt
+          cp cores/genesis_plus_gx/LICENSE.txt "$P/licencas/Genesis Plus GX.txt"
+          cp cores/snes9x/LICENSE $P/licencas/Snes9x.txt
+          cp release/info/LICENSE.txt "$P/licencas/Ficheiros info.txt"
+          mv $P/assets/COPYING "$P/licencas/Icones e tipos de letra.txt"
+          mv $P/assets/sounds/Licence.txt $P/licencas/Sons.txt
+          {
+            echo "RetroArch-XP ${GITHUB_REF_NAME} (${GITHUB_SHA:0:10})"
+            echo "  RetroArch          $(cat retroarch.upstream)"
+            for c in gpsp mgba genesis_plus_gx snes9x; do printf '  %-18s %s\n' $c "$(cat cores/$c.upstream)"; done
+          } > versoes.txt
+          { printf '\xEF\xBB\xBF'; cat release/LEIA-ME.txt; printf '\nVERSÕES\n'; sed 's/^/  /' versoes.txt; } > $P/LEIA-ME.txt
+          # O Bloco de notas do XP so parte as linhas em CRLF
+          find $P -name '*.txt' -exec sed -i 's/\r*$/\r/' {} +
+          find $P -type f | sort | xargs -d '\n' ls -l | awk '{print $5, substr($0, index($0, $9))}'
+
+      - name: Arrancar o pacote no Wine
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            wine wine32:i386 xvfb xdotool imagemagick libgl1:i386 libgl1-mesa-dri:i386
+          python3 scripts/testar_pacote.py RetroArch-XP
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RetroArch-XP
+          path: RetroArch-XP/
+
+      - name: Publicar em Releases
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd RetroArch-XP && zip -qr "../RetroArch-XP-$GITHUB_REF_NAME.zip" .)
+          {
+            echo 'RetroArch para Windows XP SP3 de 32 bits, compilado para Pentium 4 Prescott, com os cores gpSP, mGBA, Genesis Plus GX e Snes9x. Instalação e actualização: `LEIA-ME.txt`, dentro do zip.'
+            echo; echo '```'; cat versoes.txt; echo '```'
+          } > notas.md
+          gh release create "$GITHUB_REF_NAME" "RetroArch-XP-$GITHUB_REF_NAME.zip" \
+            --title "RetroArch XP $GITHUB_REF_NAME" --notes-file notas.md
