@@ -62,6 +62,17 @@ jobs:
           echo "::notice::XPLOG ${{ matrix.name }} ultimas linhas:"
           tail -n 12 build.log | while read -r l; do echo "::notice::XPLOG $l"; done
 
+      - name: nm dos simbolos em causa (snes9x)
+        if: always() && matrix.name == 'snes9x'
+        run: |
+          echo "::notice::XPNM libstdc++.a refs:"
+          i686-w64-mingw32-nm -A /usr/lib/gcc/i686-w64-mingw32/13-win32/libstdc++.a 2>/dev/null | grep -iE "ConditionVariable|GetThreadId" | head -n 30 | while read -r l; do echo "::notice::XPNM $l"; done
+          echo "::notice::XPNM libkernel32.a defs:"
+          i686-w64-mingw32-nm -A /usr/i686-w64-mingw32/lib/libkernel32.a 2>/dev/null | grep -iE "ConditionVariable|GetThreadId" | head -n 30 | while read -r l; do echo "::notice::XPNM $l"; done
+          echo "::notice::XPNM xp_compat.o:"
+          i686-w64-mingw32-nm cores/snes9x/libretro/xp_compat.o 2>/dev/null | grep -iE "ConditionVariable|GetThreadId" | while read -r l; do echo "::notice::XPNM $l"; done
+          true
+
       - name: Despejar imports de ${{ matrix.name }}
         run: |
           DLL="$(find "cores/${{ matrix.name }}" -maxdepth 3 -name '*_libretro.dll' | head -n 1)"

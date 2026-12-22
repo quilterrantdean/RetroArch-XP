@@ -14,6 +14,15 @@
  * criarem entradas na tabela de imports do kernel32. E ligado apenas
  * na build platform=win (ver o bloco XP no fim do Makefile).
  *
+ * A libstdc++ do MinGW chama estas funcoes via dllimport, ou seja
+ * atraves de ponteiros __imp_InitializeConditionVariable e afins.
+ * Definir so as funcoes nao chega: o linker continuaria a ir buscar
+ * os stubs ao libkernel32.a (e colidia com as definicoes daqui). Por
+ * isso cada funcao vem tambem com o seu ponteiro __imp_ a apontar
+ * para a implementacao local, e os nomes publicos sao wrappers finos
+ * sobre essa implementacao - assim nenhum endereco e tirado de uma
+ * funcao declarada dllimport.
+ *
  * As condicoes de variavel sao as de sempre: um semaforo conta os
  * wakeups e um contador guarda quantas threads estao a espera, tudo
  * sob uma seccao critica. Acordar a mais nao e problema (a especificacao
@@ -35,9 +44,9 @@
 #include <windows.h>
 #include <stdlib.h>
 
-/* Com _WIN32_WINNT=0x0501 os headers nao declaram CONDITION_VARIABLE
- * (e so Vista+); a nossa versao tem a mesma forma - um unico ponteiro -
- * que e o que a libstdc++ espera encontrar. */
+/* Com _WIN32_WINNT=0x0501 os headers podem nao declarar
+ * CONDITION_VARIABLE (e so Vista+); a nossa versao tem a mesma forma -
+ * um unico ponteiro - que e o que a libstdc++ espera encontrar. */
 typedef struct xp_condition_variable
 {
    PVOID Ptr;
@@ -50,7 +59,7 @@ typedef struct xp_cv_state
    volatile LONG waiters;
 } xp_cv_state_t;
 
-VOID WINAPI InitializeConditionVariable(xp_condition_variable_t *cond)
+static VOID xp_impl_InitializeConditionVariable(xp_condition_variable_t *cond)
 {
    xp_cv_state_t *state = (xp_cv_state_t*)calloc(1, sizeof(xp_cv_state_t));
    if (!state)
@@ -70,7 +79,7 @@ VOID WINAPI InitializeConditionVariable(xp_condition_variable_t *cond)
    cond->Ptr = state;
 }
 
-BOOL WINAPI SleepConditionVariableCS(xp_condition_variable_t *cond,
+static BOOL xp_impl_SleepConditionVariableCS(xp_condition_variable_t *cond,
       CRITICAL_SECTION *critical_section, DWORD timeout)
 {
    xp_cv_state_t *state = (xp_cv_state_t*)cond->Ptr;
@@ -115,12 +124,12 @@ static BOOL xp_cv_wake(xp_condition_variable_t *cond, LONG count)
    return ReleaseSemaphore(state->semaphore, count, NULL);
 }
 
-BOOL WINAPI WakeConditionVariable(xp_condition_variable_t *cond)
+static BOOL xp_impl_WakeConditionVariable(xp_condition_variable_t *cond)
 {
    return xp_cv_wake(cond, 1);
 }
 
-BOOL WINAPI WakeAllConditionVariable(xp_condition_variable_t *cond)
+static BOOL xp_impl_WakeAllConditionVariable(xp_condition_variable_t *cond)
 {
    return xp_cv_wake(cond, 0x7fffffff);
 }
@@ -146,7 +155,7 @@ typedef struct xp_thread_basic_information
    ULONG_PTR ServiceTableCookie;
 } xp_thread_basic_information_t;
 
-DWORD WINAPI GetThreadId(HANDLE thread)
+static DWORD xp_impl_GetThreadId(HANDLE thread)
 {
    xp_thread_basic_information_t info;
    xp_nt_query_information_thread_t query;
@@ -169,5 +178,44 @@ DWORD WINAPI GetThreadId(HANDLE thread)
 
    return (DWORD)(ULONG_PTR)thread;
 }
+
+/* Nomes publicos que a libstdc++ referencia directamente. */
+VOID WINAPI InitializeConditionVariable(xp_condition_variable_t *cond)
+{
+   xp_impl_InitializeConditionVariable(cond);
+}
+
+BOOL WINAPI SleepConditionVariableCS(xp_condition_variable_t *cond,
+      CRITICAL_SECTION *critical_section, DWORD timeout)
+{
+   return xp_impl_SleepConditionVariableCS(cond, critical_section, timeout);
+}
+
+BOOL WINAPI WakeConditionVariable(xp_condition_variable_t *cond)
+{
+   return xp_impl_WakeConditionVariable(cond);
+}
+
+BOOL WINAPI WakeAllConditionVariable(xp_condition_variable_t *cond)
+{
+   return xp_impl_WakeAllConditionVariable(cond);
+}
+
+DWORD WINAPI GetThreadId(HANDLE thread)
+{
+   return xp_impl_GetThreadId(thread);
+}
+
+/* Os mesmos, para quem chama via dllimport (__imp_...). */
+void *xp_imp_GetThreadId __asm__("__imp__GetThreadId@4")
+   = (void *)xp_impl_GetThreadId;
+void *xp_imp_InitializeConditionVariable __asm__("__imp__InitializeConditionVariable@4")
+   = (void *)xp_impl_InitializeConditionVariable;
+void *xp_imp_SleepConditionVariableCS __asm__("__imp__SleepConditionVariableCS@12")
+   = (void *)xp_impl_SleepConditionVariableCS;
+void *xp_imp_WakeConditionVariable __asm__("__imp__WakeConditionVariable@4")
+   = (void *)xp_impl_WakeConditionVariable;
+void *xp_imp_WakeAllConditionVariable __asm__("__imp__WakeAllConditionVariable@4")
+   = (void *)xp_impl_WakeAllConditionVariable;
 
 #endif /* _WIN32 */
