@@ -125,6 +125,11 @@ void *task_push_http_transfer_no_redirect(const char *url,
 void *task_push_http_transfer_with_user_agent(const char *url, bool mute, const char *type,
       const char *user_agent, retro_task_callback_t cb, void *userdata);
 
+/* The same, failing once @time_limit_ms have passed without the whole
+ * answer; 0 for no such limit. */
+void *task_push_http_transfer_with_user_agent_and_time_limit(const char *url, bool mute, const char *type,
+      const char *user_agent, unsigned time_limit_ms, retro_task_callback_t cb, void *userdata);
+
 void *task_push_http_transfer_with_headers(const char *url, bool mute, const char *type,
    const char *headers, retro_task_callback_t cb, void *user_data);
 

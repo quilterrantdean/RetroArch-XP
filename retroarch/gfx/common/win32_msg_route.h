@@ -83,7 +83,9 @@ enum win32_input_kind
 #define WIN32_MSG_SETFOCUS           0x0007
 #define WIN32_MSG_KILLFOCUS          0x0008
 #define WIN32_MSG_CLOSE              0x0010
+#define WIN32_MSG_QUERYENDSESSION    0x0011
 #define WIN32_MSG_QUIT               0x0012
+#define WIN32_MSG_ENDSESSION         0x0016
 #define WIN32_MSG_GETMINMAXINFO      0x0024
 #define WIN32_MSG_DISPLAYCHANGE      0x007E
 #define WIN32_MSG_NCLBUTTONDBLCLK    0x00A3
@@ -182,6 +184,8 @@ static INLINE unsigned win32_msg_route(enum win32_input_kind input,
       case WIN32_MSG_SYSCOMMAND:
       case WIN32_MSG_CHAR:
       case WIN32_MSG_CLOSE:
+      case WIN32_MSG_QUERYENDSESSION:
+      case WIN32_MSG_ENDSESSION:
       case WIN32_MSG_DESTROY:
       case WIN32_MSG_QUIT:
       case WIN32_MSG_MOVE:

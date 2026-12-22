@@ -363,9 +363,14 @@ void rcheevos_client_http_load_response(const rc_api_request_t* request,
 }
 #endif
 
-/* A login is answered with a few hundred bytes, and the game's load waits
- * for it: a server that takes longer than this has not answered. */
-#define RCHEEVOS_LOGIN_TIME_LIMIT_MS 60000
+/* The game's load waits for the login and then for the game data, and
+ * the "RA ..." indicator stays up until that load finishes or fails.
+ * Bound every request the load depends on (login and fetch-game-sets
+ * alike): without a total limit, a server that keeps sending a byte
+ * now and then defeats the stall timeout and the indicator - and the
+ * load - never ends. */
+#define RCHEEVOS_REQUEST_TIME_LIMIT_MS 60000
+#define RCHEEVOS_LOGIN_TIME_LIMIT_MS RCHEEVOS_REQUEST_TIME_LIMIT_MS
 
 void rcheevos_client_server_call(const rc_api_request_t* request,
    rc_client_server_callback_t callback, void* callback_data, rc_client_t* client)
@@ -406,8 +411,9 @@ void rcheevos_client_server_call(const rc_api_request_t* request,
 #ifdef CHEEVOS_SAVE_JSON
       if (strstr(request->post_data, "r=patch") || strstr(request->post_data, "r=achievementsets"))
       {
-         task_push_http_post_transfer_with_user_agent(request->url,
+         task_push_http_post_transfer_with_time_limit(request->url,
             request->post_data, true, "POST", rcheevos_locals->user_agent_core,
+            RCHEEVOS_REQUEST_TIME_LIMIT_MS,
             rcheevos_client_http_task_save_callback, taskdata);
          return;
       }
@@ -415,7 +421,7 @@ void rcheevos_client_server_call(const rc_api_request_t* request,
 
       task = task_push_http_post_transfer_with_time_limit(request->url,
          request->post_data, true, "POST", rcheevos_locals->user_agent_core,
-         strstr(request->post_data, "r=login") ? RCHEEVOS_LOGIN_TIME_LIMIT_MS : 0,
+         RCHEEVOS_REQUEST_TIME_LIMIT_MS,
          rcheevos_client_http_task_callback, taskdata);
       if (!task)
          goto not_sent;
@@ -428,8 +434,9 @@ void rcheevos_client_server_call(const rc_api_request_t* request,
    else
    {
       rcheevos_log_url(request->url);
-      if (!task_push_http_transfer_with_user_agent(request->url,
+      if (!task_push_http_transfer_with_user_agent_and_time_limit(request->url,
          true, "GET", rcheevos_locals->user_agent_core,
+         RCHEEVOS_REQUEST_TIME_LIMIT_MS,
          rcheevos_client_http_task_callback, taskdata))
          goto not_sent;
    }

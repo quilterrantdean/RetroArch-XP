@@ -463,7 +463,8 @@ enum platform_win32_flags
    PLAT_WIN32_FLAG_PROCESS_INSTANCE_SET     = (1 << 5),
    /* which C streams attach_console() put on the console */
    PLAT_WIN32_FLAG_CONSOLE_HAS_STDOUT       = (1 << 6),
-   PLAT_WIN32_FLAG_CONSOLE_HAS_STDERR       = (1 << 7)
+   PLAT_WIN32_FLAG_CONSOLE_HAS_STDERR       = (1 << 7),
+   PLAT_WIN32_FLAG_CONSOLE_HANDLER          = (1 << 8)
 };
 
 #ifdef HAVE_SAPI
@@ -1504,11 +1505,48 @@ static void frontend_win32_deinit(void *data)
 }
 #endif
 
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+/* The console window being closed, or the session ending, reaches a
+ * console process through this handler on its own thread - never
+ * through the window procedure, and with no handler at all the system
+ * simply kills the process, configuration save and all. Asking the
+ * window to close instead runs the ordinary quit (auto-save state,
+ * config, credentials) on the main thread, and returning TRUE keeps
+ * the system from killing the process while that runs. All this does
+ * is set the same flag WM_CLOSE sets and post the same message: both
+ * are safe to do from here. */
+static BOOL WINAPI frontend_win32_console_handler(DWORD type)
+{
+   if (     type == CTRL_C_EVENT
+         || type == CTRL_BREAK_EVENT
+         || type == CTRL_CLOSE_EVENT
+         || type == CTRL_LOGOFF_EVENT
+         || type == CTRL_SHUTDOWN_EVENT)
+   {
+      g_win32_flags |= WIN32_CMN_FLAG_QUIT;
+      if (main_window.hwnd)
+         PostMessage(main_window.hwnd, WM_CLOSE, 0, 0);
+      return TRUE;
+   }
+   return FALSE;
+}
+
+static void frontend_win32_install_console_handler(void)
+{
+   if (!(g_plat_win32_flags & PLAT_WIN32_FLAG_CONSOLE_HANDLER)
+       && SetConsoleCtrlHandler(frontend_win32_console_handler, TRUE))
+      g_plat_win32_flags |= PLAT_WIN32_FLAG_CONSOLE_HANDLER;
+}
+#endif
+
 static void frontend_win32_init(void *data)
 {
    /* Initializes DPI awareness, accelerator table, and
     * prepares programmatic resources (replaces .rc file). */
    win32_resources_init();
+#if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
+   frontend_win32_install_console_handler();
+#endif
 #if defined(_WIN32) && !defined(_XBOX)
    frontend_win32_disable_power_throttling();
 #endif
@@ -1769,35 +1807,50 @@ static void frontend_win32_attach_console(void)
       attach_console_t attach = kernel32
          ? (attach_console_t)GetProcAddress(kernel32, "AttachConsole")
          : NULL;
-      if (     !(attach && attach(RARCH_ATTACH_PARENT_PROCESS))
-            && AllocConsole())
       {
-         /* A selection in the window would block every log write */
-         DWORD mode, pid = 0;
-         get_console_window_t get_window = kernel32
-            ? (get_console_window_t)GetProcAddress(kernel32,
-                  "GetConsoleWindow")
-            : NULL;
-         HWND con = get_window ? get_window() : NULL;
-         HANDLE in = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE,
-               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
-               0, NULL);
-         if (in != INVALID_HANDLE_VALUE)
+         bool attached   = attach && attach(RARCH_ATTACH_PARENT_PROCESS);
+         bool allocated  = !attached && AllocConsole();
+         if (attached || allocated)
          {
-            if (GetConsoleMode(in, &mode))
-               SetConsoleMode(in, (mode & ~RARCH_QUICK_EDIT_MODE)
-                     | RARCH_EXTENDED_FLAGS);
-            CloseHandle(in);
-         }
+            /* A selection in the window would block every log write -
+             * in QuickEdit the console simply stops taking output
+             * until the selection is cleared, which reads as a hang
+             * at exit, while the configuration is being written.
+             * That applies to the parent's console we attached to
+             * exactly as to one of our own, so it is turned off for
+             * both; only a console we allocated is also put behind
+             * the other windows. */
+            DWORD mode;
+            HANDLE in = CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                  0, NULL);
+            if (in != INVALID_HANDLE_VALUE)
+            {
+               if (GetConsoleMode(in, &mode))
+                  SetConsoleMode(in, (mode & ~RARCH_QUICK_EDIT_MODE)
+                        | RARCH_EXTENDED_FLAGS);
+               CloseHandle(in);
+            }
 
-         /* Behind the other windows, the focus back on ours */
-         if (con)
-            SetWindowPos(con, HWND_BOTTOM, 0, 0, 0, 0,
-                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-         if (fg)
-            GetWindowThreadProcessId(fg, &pid);
-         if (pid == GetCurrentProcessId())
-            SetForegroundWindow(fg);
+            if (allocated)
+            {
+               DWORD pid = 0;
+               get_console_window_t get_window = kernel32
+                  ? (get_console_window_t)GetProcAddress(kernel32,
+                        "GetConsoleWindow")
+                  : NULL;
+               HWND con = get_window ? get_window() : NULL;
+
+               /* Behind the other windows, the focus back on ours */
+               if (con)
+                  SetWindowPos(con, HWND_BOTTOM, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+               if (fg)
+                  GetWindowThreadProcessId(fg, &pid);
+               if (pid == GetCurrentProcessId())
+                  SetForegroundWindow(fg);
+            }
+         }
       }
 
       SetConsoleTitle("Log Console");

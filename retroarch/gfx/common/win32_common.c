@@ -1230,6 +1230,19 @@ static LRESULT CALLBACK wnd_proc_common(
                   (uint32_t)wparam, mod, RETRO_DEVICE_KEYBOARD);
          }
          return TRUE;
+      /* The session is ending (shutdown, logoff): take the ordinary
+       * quit while there is still a main thread to take it on, or the
+       * process is killed with its configuration unsaved. Answering
+       * the query lets the shutdown proceed; the quit proceeds with
+       * it, as fast as one frame. */
+      case WM_QUERYENDSESSION:
+         g_win32_flags |= WIN32_CMN_FLAG_QUIT;
+         *quit          = true;
+         return TRUE;
+      case WM_ENDSESSION:
+         g_win32_flags |= WIN32_CMN_FLAG_QUIT;
+         *quit          = true;
+         break;
       case WM_CLOSE:
       case WM_DESTROY:
       case WM_QUIT:
@@ -1419,7 +1432,9 @@ typedef char win32_msg_route_numbers_check[
       && WIN32_MSG_SETFOCUS           == WM_SETFOCUS
       && WIN32_MSG_KILLFOCUS          == WM_KILLFOCUS
       && WIN32_MSG_CLOSE              == WM_CLOSE
+      && WIN32_MSG_QUERYENDSESSION    == WM_QUERYENDSESSION
       && WIN32_MSG_QUIT               == WM_QUIT
+      && WIN32_MSG_ENDSESSION         == WM_ENDSESSION
       && WIN32_MSG_GETMINMAXINFO      == WM_GETMINMAXINFO
       && WIN32_MSG_DISPLAYCHANGE      == WM_DISPLAYCHANGE
       && WIN32_MSG_NCLBUTTONDBLCLK    == WM_NCLBUTTONDBLCLK

@@ -1260,6 +1260,14 @@ void* task_push_http_transfer_with_user_agent(const char *url, bool mute,
    const char *type, const char *user_agent,
    retro_task_callback_t cb, void *user_data)
 {
+   return task_push_http_transfer_with_user_agent_and_time_limit(url,
+         mute, type, user_agent, 0, cb, user_data);
+}
+
+void* task_push_http_transfer_with_user_agent_and_time_limit(const char *url, bool mute,
+   const char *type, const char *user_agent, unsigned time_limit_ms,
+   retro_task_callback_t cb, void *user_data)
+{
    struct http_connection_t *conn;
 
    if (!url || !*url)
@@ -1270,6 +1278,7 @@ void* task_push_http_transfer_with_user_agent(const char *url, bool mute,
 
    if (user_agent)
       net_http_connection_set_user_agent(conn, user_agent);
+   net_http_connection_set_time_limit(conn, time_limit_ms);
 
    return task_push_http_transfer_generic(conn, url, mute, false, cb, user_data);
 }
