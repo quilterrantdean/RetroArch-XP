@@ -78,6 +78,9 @@ jobs:
           rep('cond->Ptr = state;',
               'XPTRACE("XPINIT sem %p\\n", (void*)state->semaphore); cond->Ptr = state;',
               'init-sem')
+          rep('if (!state->semaphore)',
+              'XPTRACE("XPINIT semcall ret %p\\n", (void*)state->semaphore); if (!state->semaphore)',
+              'init-semcall')
           rep('xp_impl_InitializeConditionVariable(cond);',
               'XPTRACE("XPINIT wrap-in\\n"); xp_impl_InitializeConditionVariable(cond); XPTRACE("XPINIT wrap-out\\n");',
               'init-wrap')
@@ -93,8 +96,27 @@ jobs:
             AR=i686-w64-mingw32-ar \
             GIT_VERSION="\" ${COMMIT:0:7}\"" 2>&1 | tee build.log
           grep -iE "error" build.log | head -20 || true
+          cat > semtest.c <<'EOF'
+          #include <windows.h>
+          #include <stdio.h>
+          int main(void) {
+              DWORD m[6] = {0x7fffffff, 0x3fffffff, 0x10000000, 0x100000, 4096, 1};
+              int i;
+              for (i = 0; i < 6; i++) {
+                  HANDLE h;
+                  printf("SEMTEST try %lu\n", (unsigned long)m[i]); fflush(stdout);
+                  h = CreateSemaphoreA(NULL, 0, m[i], NULL);
+                  printf("SEMTEST -> %p err=%lu\n", (void*)h, (unsigned long)GetLastError()); fflush(stdout);
+                  if (h) CloseHandle(h);
+              }
+              printf("SEMTEST done\n");
+              return 0;
+          }
+          EOF
+          i686-w64-mingw32-gcc-win32 -o semtest.exe semtest.c && echo "semtest compilado"
           mkdir -p out
           cp cores/snes9x/libretro/snes9x_libretro.dll out/
+          cp semtest.exe out/
 
       - name: Publicar snes9x de probe
         uses: actions/upload-artifact@v4
@@ -142,6 +164,11 @@ jobs:
         run: |
           cp ra/retroarch.exe pkg/
           cp sn/snes9x_libretro.dll pkg/cores/
+          cp sn/semtest.exe pkg/ 2>/dev/null || true
+          export WINEARCH=win32
+          export WINEPREFIX="$PWD/wptest"
+          timeout 120 wine semtest.exe 2>&1 | while read -r l; do echo "RESULTADO $l"; done
+          echo "RESULTADO semtest fim (timeout doutabove = pendurou)" 
           cat > probe.py <<'PYEOF'
           import importlib.util, os, shutil, socket, subprocess, tempfile, time
 
