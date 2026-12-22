@@ -28,7 +28,7 @@ jobs:
             gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 \
             mingw-w64-i686-dev
 
-      - name: nm: quem referencia as APIs do Vista
+      - name: "nm: quem referencia as APIs do Vista"
         run: |
           for a in $(find /usr -name 'libstdc++.a' -o -name 'libmcfgthread*.a' -o -name 'libwinpthread*.a' -o -name 'libgcc.a' 2>/dev/null | grep i686 | sort -u); do
             echo "== $a"
