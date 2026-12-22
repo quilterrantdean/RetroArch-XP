@@ -1,0 +1,484 @@
+/*  RetroArch - A frontend for libretro.
+ *  Copyright (C) 2011-2017 - Daniel De Matteis
+ *  Copyright (C) 2014-2017 - Jean-André Santoni
+ *  Copyright (C) 2016-2019 - Brad Parker
+ *  Copyright (C) 2019-2020 - James Leaver
+ *
+ *  RetroArch is free software: you can redistribute it and/or modify it under the terms
+ *  of the GNU General Public License as published by the Free Software Found-
+ *  ation, either version 3 of the License, or (at your option) any later version.
+ *
+ *  RetroArch is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ *  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ *  PURPOSE.  See the GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along with RetroArch.
+ *  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "com_retroarch_browser_retroactivity_RetroActivityCommon.h"
+
+#include <retro_atomic.h>
+
+#include <string/stdstring.h>
+#include "../../frontend/drivers/platform_unix.h"
+
+#include "play_feature_delivery.h"
+#include <queues/task_queue.h>
+#include <compat/strl.h>
+
+/***************************/
+/* Globals (do not fix...) */
+/***************************/
+
+/* Java reports core download status asynchronously, from its own
+ * thread. The whole status of the transaction is one word, so the
+ * callbacks, the claim and the task polling it never lock. */
+
+/* word: progress (0-100), status, ACTIVE, CLAIMING, generation */
+#define PFD_PROGRESS_MASK 0x7F
+#define PFD_STATUS_SHIFT  7
+#define PFD_STATUS_MASK   (0xF << PFD_STATUS_SHIFT)
+#define PFD_ACTIVE        (1 << 11)
+#define PFD_CLAIMING      (1 << 12)
+#define PFD_GEN_ONE       (1 << 13)
+#define PFD_GEN_MASK      0x7FFFE000
+
+#define PFD_STATUS(w)     \
+   ((enum play_feature_delivery_install_status) \
+    (((w) & PFD_STATUS_MASK) >> PFD_STATUS_SHIFT))
+
+typedef struct
+{
+   retro_atomic_int_t word;
+   /* Of the active transaction; written while CLAIMING, read once
+    * ACTIVE is seen, and only trusted if the word is unchanged. */
+   retro_atomic_int_t waiter;
+   /* Cached result of play_feature_delivery_enabled_internal():
+    * -1 = not yet known, 0 = disabled, 1 = enabled.  Queried
+    * frequently, often in loops, so the fast path is a single
+    * acquire load with no lock.  A cold race can at worst work
+    * the answer out twice; both stores write the same value. */
+   retro_atomic_int_t enabled_cached;
+} play_feature_delivery_state_t;
+
+static play_feature_delivery_state_t play_feature_delivery_state = {
+   RETRO_ATOMIC_INT_INITIALIZER(PLAY_FEATURE_DELIVERY_IDLE
+         << PFD_STATUS_SHIFT),       /* word */
+   RETRO_ATOMIC_INT_INITIALIZER(0),  /* waiter */
+   RETRO_ATOMIC_INT_INITIALIZER(-1), /* enabled_cached */
+};
+
+static play_feature_delivery_state_t* play_feature_delivery_get_state(void)
+{
+   return &play_feature_delivery_state;
+}
+
+/**********************/
+/* JNI Native Methods */
+/**********************/
+
+/*
+ * Class:     com_retroarch_browser_retroactivity_RetroActivityCommon
+ * Method:    coreInstallInitiated
+ * Signature: (IZ)V
+ */
+JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCommon_coreInstallInitiated
+      (JNIEnv *env, jobject this_obj, jint generation, jboolean successful)
+{
+   play_feature_delivery_state_t* state = play_feature_delivery_get_state();
+
+   for (;;)
+   {
+      uint32_t waiter;
+      int nw;
+      int w = retro_atomic_load_acquire_int(&state->word);
+
+      /* A later request may be for the same core. */
+      if (!(w & PFD_ACTIVE) || (w & PFD_GEN_MASK) != generation)
+         return;
+      waiter = (uint32_t)retro_atomic_load_relaxed_int(&state->waiter);
+      nw     = w & ~PFD_STATUS_MASK;
+      if (successful)
+         nw |= PLAY_FEATURE_DELIVERY_STARTING << PFD_STATUS_SHIFT;
+      else
+         nw  = (nw & ~PFD_ACTIVE)
+            | (PLAY_FEATURE_DELIVERY_FAILED << PFD_STATUS_SHIFT);
+      if (retro_atomic_cas_int(&state->word, w, nw))
+      {
+         task_queue_wake(waiter);
+         return;
+      }
+   }
+}
+
+/*
+ * Class:     com_retroarch_browser_retroactivity_RetroActivityCommon
+ * Method:    coreInstallStatusChanged
+ * Signature: (IJJ)V
+ */
+JNIEXPORT void JNICALL Java_com_retroarch_browser_retroactivity_RetroActivityCommon_coreInstallStatusChanged
+      (JNIEnv *env, jobject thisObj, jint status, jlong bytes_downloaded, jlong total_bytes_to_download)
+{
+   play_feature_delivery_state_t* state = play_feature_delivery_get_state();
+   unsigned progress                    = 100;
+   enum play_feature_delivery_install_status last_status;
+   bool active                          = true;
+
+   /* Determine download progress */
+   if (total_bytes_to_download > 0)
+   {
+      progress = (unsigned)
+            (((float)bytes_downloaded * 100.0f /
+                  (float)total_bytes_to_download) + 0.5f);
+      if (progress > 100)
+         progress = 100;
+   }
+
+   /* Check status */
+   switch (status)
+   {
+      case 0: /* INSTALL_STATUS_DOWNLOADING */
+         last_status = PLAY_FEATURE_DELIVERY_DOWNLOADING;
+         break;
+      case 1: /* INSTALL_STATUS_INSTALLING */
+         last_status = PLAY_FEATURE_DELIVERY_INSTALLING;
+         break;
+      case 2: /* INSTALL_STATUS_INSTALLED */
+         last_status = PLAY_FEATURE_DELIVERY_INSTALLED;
+         active      = false;
+         break;
+      case 3: /* INSTALL_STATUS_FAILED */
+      default:
+         last_status = PLAY_FEATURE_DELIVERY_FAILED;
+         active      = false;
+         break;
+   }
+
+   for (;;)
+   {
+      uint32_t waiter;
+      int nw;
+      int w = retro_atomic_load_acquire_int(&state->word);
+
+      /* Only update status if an install is active */
+      if (!(w & PFD_ACTIVE))
+         return;
+      waiter = (uint32_t)retro_atomic_load_relaxed_int(&state->waiter);
+      nw     = (w & PFD_GEN_MASK)
+         | (int)progress
+         | ((int)last_status << PFD_STATUS_SHIFT)
+         | (active ? PFD_ACTIVE : 0);
+      if (retro_atomic_cas_int(&state->word, w, nw))
+      {
+         task_queue_wake(waiter);
+         return;
+      }
+   }
+}
+
+/**********/
+/* Status */
+/**********/
+
+static bool play_feature_delivery_get_core_name(
+      const char *core_file, char *core_name, size_t len)
+{
+   size_t core_file_len;
+
+   if (!core_file || !*core_file)
+      return false;
+
+   core_file_len = strlen(core_file);
+
+   if (len < core_file_len)
+      return false;
+
+   /* Ensure that core_file has the correct
+    * suffix */
+   if (!string_ends_with_size(core_file, "_libretro_android.so",
+         core_file_len, STRLEN_CONST("_libretro_android.so")))
+      return false;
+
+   /* Copy core_file and remove suffix */
+   strlcpy(core_name, core_file, len);
+   core_name[core_file_len - STRLEN_CONST("_libretro_android.so")] = '\0';
+
+   return true;
+}
+
+/* 1 if the current build utilises play feature
+ * delivery, 0 if not, -1 while the frontend has
+ * not yet read the build flags from Java.
+ * > Play Store builds do, except the Meta Quest
+ *   build, which uses the core downloader */
+static int play_feature_delivery_enabled_internal(void)
+{
+   const struct android_app *app = (const struct android_app*)g_android;
+
+   if (!app || !app->isPlayStoreBuild)
+      return -1;
+
+   return (app->is_play_store_build && !app->is_meta_quest_build) ? 1 : 0;
+}
+
+/* Returns true if current build utilises
+ * play feature delivery */
+bool play_feature_delivery_enabled(void)
+{
+   play_feature_delivery_state_t* state = play_feature_delivery_get_state();
+   int cached = retro_atomic_load_acquire_int(&state->enabled_cached);
+
+   if (cached < 0)
+   {
+      if ((cached = play_feature_delivery_enabled_internal()) < 0)
+         return false;
+      retro_atomic_store_release_int(&state->enabled_cached, cached);
+   }
+
+   return (cached == 1);
+}
+
+/* Returns a list of cores currently available
+ * via play feature delivery.
+ * Returns owned, NULL-terminated filenames on success, or
+ * NULL on failure */
+char **play_feature_delivery_available_cores(void)
+{
+   JNIEnv *env                   = jni_thread_getenv();
+   struct android_app *app       = (struct android_app*)g_android;
+   char **core_list = NULL;
+   size_t count = 0;
+   jobjectArray available_cores  = NULL;
+   jsize num_cores;
+   jsize i;
+
+   if (!env || !app || !app->getAvailableCores)
+      goto error;
+
+   CALL_OBJ_METHOD(env, available_cores, app->activity->clazz,
+         app->getAvailableCores);
+   if (!available_cores)
+      goto error;
+
+   num_cores = (*env)->GetArrayLength(env, available_cores);
+   if (num_cores <= 0 || (size_t)num_cores >= SIZE_MAX / sizeof(*core_list)
+         || !(core_list = (char**)calloc((size_t)num_cores + 1, sizeof(*core_list))))
+      goto error;
+
+   for (i = 0; i < num_cores; i++)
+   {
+      static const char suffix[] = "_libretro_android.so";
+      jstring name = (jstring)(*env)->GetObjectArrayElement(
+            env, available_cores, i);
+      const char *core_name;
+      size_t len;
+      char *core_file;
+
+      if (!name)
+      {
+         JNI_EXCEPTION(env);
+         goto error;
+      }
+
+      core_name = (*env)->GetStringUTFChars(env, name, NULL);
+      if (!core_name)
+      {
+         (*env)->DeleteLocalRef(env, name);
+         JNI_EXCEPTION(env);
+         goto error;
+      }
+
+      /* Only the list owns bytes beyond ReleaseStringUTFChars. */
+      len       = strlen(core_name);
+      core_file = len && len <= SIZE_MAX - sizeof(suffix)
+            ? (char*)malloc(len + sizeof(suffix))
+            : NULL;
+      if (core_file)
+      {
+         memcpy(core_file, core_name, len);
+         memcpy(core_file + len, suffix, sizeof(suffix));
+         core_list[count++] = core_file;
+      }
+      (*env)->ReleaseStringUTFChars(env, name, core_name);
+      (*env)->DeleteLocalRef(env, name);
+      if (len && !core_file)
+         goto error;
+   }
+
+   if (!count)
+      goto error;
+
+   (*env)->DeleteLocalRef(env, available_cores);
+   return core_list;
+
+error:
+   if (available_cores)
+      (*env)->DeleteLocalRef(env, available_cores);
+   play_feature_delivery_free_cores(core_list);
+
+   return NULL;
+}
+
+/* Returns true if specified core is currently
+ * installed via play feature delivery */
+bool play_feature_delivery_core_installed(const char *core_file)
+{
+   JNIEnv *env             = jni_thread_getenv();
+   struct android_app *app = (struct android_app*)g_android;
+   jstring name;
+   jboolean installed;
+   char core_name[256];
+   const unsigned char *p;
+
+   if (!env || !app || !app->isCoreInstalled ||
+       !play_feature_delivery_get_core_name(
+          core_file, core_name, sizeof(core_name)) || !*core_name)
+      return false;
+
+   /* Play module names are ASCII. Never pass arbitrary filename
+    * bytes to NewStringUTF, which requires modified UTF-8. */
+   for (p = (const unsigned char*)core_name; *p; p++)
+      if (*p > 127)
+         return false;
+
+   name = (*env)->NewStringUTF(env, core_name);
+   if (!name)
+   {
+      JNI_EXCEPTION(env);
+      return false;
+   }
+
+   installed = (*env)->CallBooleanMethod(env, app->activity->clazz,
+         app->isCoreInstalled, name);
+   (*env)->DeleteLocalRef(env, name);
+   if ((*env)->ExceptionCheck(env))
+   {
+      (*env)->ExceptionDescribe(env);
+      (*env)->ExceptionClear(env);
+      return false;
+   }
+   return installed == JNI_TRUE;
+}
+
+/* Fetches last recorded status of the most
+ * recently initiated play feature delivery
+ * install transaction.
+ * 'progress' is an integer from 0-100.
+ * Returns true if a transaction is currently
+ * in progress. */
+bool play_feature_delivery_download_status(
+      enum play_feature_delivery_install_status *status,
+      unsigned *progress)
+{
+   int w = retro_atomic_load_acquire_int(
+         &play_feature_delivery_get_state()->word);
+
+   if (status)
+      *status   = PFD_STATUS(w);
+
+   if (progress)
+      *progress = (unsigned)(w & PFD_PROGRESS_MASK);
+
+   return (w & PFD_ACTIVE) != 0;
+}
+
+/***********/
+/* Control */
+/***********/
+
+/* Initialises download of the specified core.
+ * Returns false in the event of an error.
+ * Download status should be monitored via
+ * play_feature_delivery_download_status() */
+bool play_feature_delivery_download(const char *core_file, uint32_t waiter)
+{
+   play_feature_delivery_state_t* state = play_feature_delivery_get_state();
+   JNIEnv *env                          = jni_thread_getenv();
+   struct android_app *app              = (struct android_app*)g_android;
+   int generation;
+   char core_name[256];
+   jstring core_name_jni;
+
+   core_name[0] = '\0';
+
+   if (   !env
+       || !app
+       || !app->downloadCore)
+      return false;
+
+   /* Extract core name */
+   if (!play_feature_delivery_get_core_name(
+         core_file, core_name, sizeof(core_name)))
+      return false;
+
+   /* We only support one download at a time. CLAIMING keeps the
+    * callbacks and other claims off until the transaction is set up;
+    * Java is asked once it is visible, as it may answer on this
+    * thread. */
+   for (;;)
+   {
+      int w = retro_atomic_load_acquire_int(&state->word);
+      if (w & (PFD_ACTIVE | PFD_CLAIMING))
+         return false;
+      if (retro_atomic_cas_int(&state->word, w, w | PFD_CLAIMING))
+      {
+         generation = (int)(((unsigned)w + PFD_GEN_ONE) & PFD_GEN_MASK);
+         retro_atomic_store_relaxed_int(&state->waiter, (int)waiter);
+         retro_atomic_store_release_int(&state->word,
+               generation | PFD_ACTIVE
+               | (PLAY_FEATURE_DELIVERY_PENDING << PFD_STATUS_SHIFT));
+         break;
+      }
+   }
+
+   core_name_jni = (*env)->NewStringUTF(env, core_name);
+   if (core_name_jni)
+   {
+      (*env)->CallVoidMethod(env, app->activity->clazz,
+            app->downloadCore, core_name_jni, generation);
+      (*env)->DeleteLocalRef(env, core_name_jni);
+      if (!(*env)->ExceptionCheck(env))
+         return true;
+   }
+
+   /* No initiation callback is guaranteed if dispatch failed. */
+   JNI_EXCEPTION(env);
+   Java_com_retroarch_browser_retroactivity_RetroActivityCommon_coreInstallInitiated(
+         env, NULL, generation, JNI_FALSE);
+   return false;
+}
+
+/* Deletes specified core.
+ * Returns false in the event of an error. */
+bool play_feature_delivery_delete(const char *core_file)
+{
+   JNIEnv *env             = jni_thread_getenv();
+   struct android_app *app = (struct android_app*)g_android;
+   char core_name[256];
+   jstring core_name_jni;
+
+   core_name[0] = '\0';
+
+   if (   !env
+       || !app
+       || !app->deleteCore)
+      return false;
+
+   /* Extract core name */
+   if (!play_feature_delivery_get_core_name(
+         core_file, core_name, sizeof(core_name)))
+      return false;
+
+   /* Convert to a Java-style string */
+   core_name_jni = (*env)->NewStringUTF(env, core_name);
+
+   /* Request core deletion */
+   CALL_VOID_METHOD_PARAM(env, app->activity->clazz,
+         app->deleteCore, core_name_jni);
+
+   /* Free core_name_jni reference */
+   (*env)->DeleteLocalRef(env, core_name_jni);
+
+   return true;
+}

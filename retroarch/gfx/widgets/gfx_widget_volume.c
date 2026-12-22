@@ -1,0 +1,437 @@
+/*  RetroArch - A frontend for libretro.
+ *  Copyright (C) 2014-2017 - Jean-André Santoni
+ *  Copyright (C) 2015-2018 - Andre Leiradella
+ *  Copyright (C) 2018-2020 - natinusala
+ *
+ *  RetroArch is free software: you can redistribute it and/or modify it under the terms
+ *  of the GNU General Public License as published by the Free Software Found-
+ *  ation, either version 3 of the License, or (at your option) any later version.
+ *
+ *  RetroArch is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ *  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ *  PURPOSE.  See the GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along with RetroArch.
+ *  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <stdlib.h>
+
+#include <retro_miscellaneous.h>
+#include <file/file_path.h>
+#include <queues/mpsc_stack.h>
+
+#include "../gfx_widgets.h"
+#include "../gfx_animation.h"
+#include "../gfx_display.h"
+#include "../../tasks/tasks_internal.h"
+#include "../gfx_surface.h"
+
+/* Constants */
+#define VOLUME_DURATION 3000
+
+enum gfx_widget_volume_icon
+{
+   ICON_MED = 0,
+   ICON_MAX,
+   ICON_MIN,
+   ICON_MUTE,
+
+   ICON_LAST
+};
+
+static const char* const ICONS_NAMES[ICON_LAST] = {
+   "menu_volume_med.png",
+   "menu_volume_max.png",
+   "menu_volume_min.png",
+   "menu_volume_mute.png",
+};
+
+/* Widget state */
+struct gfx_widget_volume_state
+{
+   uintptr_t tag;
+   gfx_surface_t *textures[ICON_LAST];
+
+   unsigned widget_width;
+   unsigned widget_height;
+
+   float bar_background[16];
+   float bar_normal[16];
+   float bar_loud[16];
+   float bar_loudest[16];
+   float alpha;
+   float text_alpha;
+   float percent;
+   float timer;   /* float alignment */
+
+   bool mute;
+   char db_label[48];
+   char percent_label[16];
+};
+
+typedef struct gfx_widget_volume_state gfx_widget_volume_state_t;
+
+/* A change from any thread, applied by the widgets' owner in iterate() */
+struct volume_cmd
+{
+   mpsc_stack_node_t link;  /* first: the stack's, from push to drain */
+   float db;
+   bool  mute;
+};
+
+static mpsc_stack_t volume_pending;
+
+static gfx_widget_volume_state_t p_w_volume_st = {
+   (uintptr_t) &p_w_volume_st,
+   {0},
+   0,
+   0,
+   COLOR_HEX_TO_FLOAT(BG_COLOR_DEFAULT, 1.0f),
+   COLOR_HEX_TO_FLOAT(ICON_COLOR_BLUE, 1.0f),
+   COLOR_HEX_TO_FLOAT(ICON_COLOR_YELLOW, 1.0f),
+   COLOR_HEX_TO_FLOAT(ICON_COLOR_RED, 1.0f),
+   0.0f,
+   0.0f,
+   1.0f,
+   0.0f,
+   false,
+   {0},
+   {0}
+};
+
+static void gfx_widget_volume_frame(void* data, void *user_data)
+{
+   float pure_white[16]             = {
+      1.00, 1.00, 1.00, 1.00,
+      1.00, 1.00, 1.00, 1.00,
+      1.00, 1.00, 1.00, 1.00,
+      1.00, 1.00, 1.00, 1.00,
+   };
+   gfx_widget_volume_state_t *state        = &p_w_volume_st;
+
+   if (state->alpha > 0.0f)
+   {
+      video_frame_info_t *video_info       = (video_frame_info_t*)data;
+      dispgfx_widget_t *p_dispwidget       = (dispgfx_widget_t*)user_data;
+      gfx_widget_font_data_t *font_regular = &p_dispwidget->gfx_widget_fonts.regular;
+
+      void *userdata                       = video_info->userdata;
+      unsigned video_width                 = VIDEO_SCALE_W(video_info->dims);
+      unsigned video_height                = VIDEO_SCALE_H(video_info->dims);
+
+      unsigned padding                     = p_dispwidget->simple_widget_padding;
+
+      float* backdrop_orig                 = p_dispwidget->backdrop_orig;
+
+      uintptr_t volume_icon                = 0;
+      unsigned icon_size                   = GFX_SURFACE_HANDLE(state->textures[ICON_MED]) ? state->widget_height : padding;
+      unsigned text_color                  = COLOR_TEXT_ALPHA(TEXT_COLOR_INFO, (unsigned)(state->text_alpha*255.0f));
+      unsigned text_color_db               = COLOR_TEXT_ALPHA(TEXT_COLOR_FAINT, (unsigned)(state->text_alpha*255.0f));
+
+      unsigned bar_x                       = icon_size;
+      unsigned bar_height                  = font_regular->line_height / 2;
+      unsigned bar_width                   = state->widget_width - bar_x - padding;
+      unsigned bar_y                       = state->widget_height / 2 + bar_height;
+
+      float *bar_background                = NULL;
+      float *bar_foreground                = NULL;
+      float bar_percentage                 = 0.0f;
+      gfx_display_t            *p_disp     = (gfx_display_t*)video_info->disp_userdata;
+      gfx_display_ctx_driver_t *dispctx    = p_disp->dispctx;
+
+      /* Note: Volume + percentage text has no component
+       * that extends below the baseline, so we shift
+       * the text down by the font descender to achieve
+       * better spacing */
+      unsigned volume_text_y               = (bar_y / 2.0f)
+         + font_regular->line_centre_offset
+         + font_regular->line_descender;
+
+      if (state->mute)
+         volume_icon                       = GFX_SURFACE_HANDLE(state->textures[ICON_MUTE]);
+      else if (state->percent <= 1.0f)
+      {
+         if (state->percent <= 0.5f)
+            volume_icon                    = GFX_SURFACE_HANDLE(state->textures[ICON_MIN]);
+         else
+            volume_icon                    = GFX_SURFACE_HANDLE(state->textures[ICON_MED]);
+
+         bar_background                    = state->bar_background;
+         bar_foreground                    = state->bar_normal;
+         bar_percentage                    = state->percent;
+      }
+      else if (state->percent > 1.0f && state->percent <= 2.0f)
+      {
+         volume_icon                       = GFX_SURFACE_HANDLE(state->textures[ICON_MAX]);
+
+         bar_background                    = state->bar_normal;
+         bar_foreground                    = state->bar_loud;
+         bar_percentage                    = state->percent - 1.0f;
+      }
+      else
+      {
+         volume_icon                       = GFX_SURFACE_HANDLE(state->textures[ICON_MAX]);
+
+         bar_background                    = state->bar_loud;
+         bar_foreground                    = state->bar_loudest;
+         bar_percentage                    = state->percent - 2.0f;
+      }
+
+      if (bar_percentage > 1.0f)
+         bar_percentage                    = 1.0f;
+
+      /* Backdrop */
+      gfx_display_set_alpha(backdrop_orig, state->alpha);
+
+      gfx_display_draw_quad(
+            p_disp,
+            userdata,
+            VIDEO_SCALE_PACK(video_width, video_height),
+            0, 0,
+            VIDEO_SCALE_PACK(
+               (state->mute) ? state->widget_height : state->widget_width,
+               state->widget_height),
+            VIDEO_SCALE_PACK(video_width, video_height),
+            backdrop_orig,
+            NULL
+            );
+
+      /* Icon */
+      if (volume_icon)
+      {
+         gfx_display_set_alpha(pure_white, state->text_alpha);
+
+         gfx_display_blend_begin(dispctx, userdata);
+         gfx_widgets_draw_icon(
+               userdata,
+               p_disp,
+               VIDEO_SCALE_PACK(video_width, video_height),
+               VIDEO_SCALE_PACK(icon_size, icon_size),
+               volume_icon,
+               0,
+               0,
+               0.0f, /* rad */
+               1.0f, /* cos(rad)   = cos(0)  = 1.0f */
+               0.0f, /* sine(rad)  = sine(0) = 0.0f */
+               pure_white
+               );
+         gfx_display_blend_end(dispctx, userdata);
+      }
+
+      if (state->mute)
+      {
+         if (!GFX_SURFACE_HANDLE(state->textures[ICON_MUTE]))
+         {
+            const char *text  = msg_hash_to_str(MSG_AUDIO_MUTED);
+            gfx_widgets_draw_text(font_regular,
+                  text,
+                  state->widget_width / 2,
+                  state->widget_height / 2.0f
+                  + font_regular->line_centre_offset,
+                  VIDEO_SCALE_PACK(video_width, video_height),
+                  text_color, TEXT_ALIGN_CENTER,
+                  true);
+         }
+      }
+      else
+      {
+         /* Bar */
+         gfx_display_set_alpha(bar_background, state->text_alpha);
+         gfx_display_set_alpha(bar_foreground, state->text_alpha);
+
+         gfx_display_draw_quad(
+               p_disp,
+               userdata,
+               VIDEO_SCALE_PACK(video_width, video_height),
+               bar_x + bar_percentage * bar_width, bar_y,
+               VIDEO_SCALE_PACK(bar_width - bar_percentage * bar_width,
+                     bar_height),
+               VIDEO_SCALE_PACK(video_width, video_height),
+               bar_background,
+               NULL
+               );
+
+         gfx_display_draw_quad(
+               p_disp,
+               userdata,
+               VIDEO_SCALE_PACK(video_width, video_height),
+               bar_x, bar_y,
+               VIDEO_SCALE_PACK(bar_percentage * bar_width, bar_height),
+               VIDEO_SCALE_PACK(video_width, video_height),
+               bar_foreground,
+               NULL
+               );
+
+         /* Text */
+         gfx_widgets_draw_text(font_regular,
+               state->db_label,
+               state->widget_width - padding, volume_text_y,
+               VIDEO_SCALE_PACK(video_width, video_height),
+               text_color_db,
+               TEXT_ALIGN_RIGHT,
+               false);
+
+         gfx_widgets_draw_text(font_regular,
+            state->percent_label,
+            icon_size, volume_text_y,
+            VIDEO_SCALE_PACK(video_width, video_height),
+            text_color,
+            TEXT_ALIGN_LEFT,
+            false);
+      }
+   }
+}
+
+static void gfx_widget_volume_timer_end(void *userdata)
+{
+   gfx_animation_ctx_entry_t entry;
+   gfx_widget_volume_state_t *state = &p_w_volume_st;
+
+   entry.cb             = NULL;
+   entry.duration       = MSG_QUEUE_ANIMATION_DURATION;
+   entry.easing_enum    = EASING_OUT_QUAD;
+   entry.subject        = &state->alpha;
+   entry.tag            = state->tag;
+   entry.target_value   = 0.0f;
+   entry.userdata       = NULL;
+
+   gfx_animation_push_widget(&entry);
+
+   entry.subject        = &state->text_alpha;
+
+   gfx_animation_push_widget(&entry);
+}
+
+static void gfx_widget_volume_update_and_show_state(float new_volume, bool mute)
+{
+   gfx_timer_ctx_entry_t entry;
+   gfx_widget_volume_state_t *state = &p_w_volume_st;
+
+   gfx_animation_kill_widget_by_tag(&state->tag);
+
+   /* The fade changes opacity only. Format once on the widget thread. */
+   if (!mute)
+   {
+      state->percent = pow(10, new_volume / 20);
+      snprintf(state->db_label, sizeof(state->db_label),
+            new_volume >= 0 ? "+%.1f dB" : "%.1f dB", new_volume);
+      snprintf(state->percent_label, sizeof(state->percent_label),
+            "%d%%", (int)(state->percent * 100.0f));
+   }
+   state->alpha      = DEFAULT_BACKDROP;
+   state->text_alpha = 1.0f;
+   state->mute       = mute;
+
+   entry.cb          = gfx_widget_volume_timer_end;
+   entry.duration    = VOLUME_DURATION;
+   entry.userdata    = NULL;
+
+   gfx_animation_timer_start_widget(&state->timer, &entry);
+}
+
+void gfx_widget_volume_update_and_show(float new_volume, bool mute)
+{
+   struct volume_cmd *cmd = (struct volume_cmd*)malloc(sizeof(*cmd));
+   if (!cmd)
+      return;
+   cmd->db   = new_volume;
+   cmd->mute = mute;
+   mpsc_stack_push(&volume_pending, &cmd->link);
+}
+
+static void gfx_widget_volume_release(mpsc_stack_node_t *link)
+{
+   while (link)
+   {
+      mpsc_stack_node_t *next = link->next;
+      free(link);
+      link = next;
+   }
+}
+
+static void gfx_widget_volume_iterate(void *user_data,
+      unsigned dims, bool fullscreen,
+      const char *dir_assets, char *font_path, bool is_threaded)
+{
+   /* The stack is newest first. Each command is an absolute volume
+    * and mute snapshot, so only the head can reach the next frame. */
+   mpsc_stack_node_t *link = mpsc_stack_drain(&volume_pending);
+   if (link)
+   {
+      const struct volume_cmd *cmd = (const struct volume_cmd*)link;
+      gfx_widget_volume_update_and_show_state(cmd->db, cmd->mute);
+      gfx_widget_volume_release(link);
+   }
+}
+
+static void gfx_widget_volume_layout(
+      void *data,
+      bool is_threaded, const char *dir_assets, char *font_path)
+{
+   dispgfx_widget_t *p_dispwidget       = (dispgfx_widget_t*)data;
+   gfx_widget_volume_state_t *state     = &p_w_volume_st;
+   unsigned last_video_width            = VIDEO_SCALE_W(p_dispwidget->last_video_dims);
+   gfx_widget_font_data_t *font_regular = &p_dispwidget->gfx_widget_fonts.regular;
+
+   state->widget_height                 = font_regular->line_height * 4;
+   state->widget_width                  = state->widget_height * 4;
+
+   /* Volume widget cannot exceed screen width
+    * > If it does, scale it down */
+   if (state->widget_width > last_video_width)
+   {
+      state->widget_width  = last_video_width;
+      state->widget_height = state->widget_width / 4;
+   }
+}
+
+static void gfx_widget_volume_context_reset(bool is_threaded,
+      unsigned dims, bool fullscreen,
+      const char *dir_assets, char *font_path,
+      char* menu_png_path,
+      char* widgets_png_path)
+{
+   gfx_widgets_load_monochrome(p_w_volume_st.textures, ICONS_NAMES,
+         ICON_LAST, menu_png_path);
+}
+
+static void gfx_widget_volume_context_destroy(void)
+{
+   size_t i;
+   gfx_widget_volume_state_t *state     = &p_w_volume_st;
+
+   for (i = 0; i < ICON_LAST; i++)
+   {
+      gfx_surface_free(state->textures[i]);
+      state->textures[i] = NULL;
+   }
+}
+
+static void gfx_widget_volume_free(void)
+{
+   gfx_widget_volume_state_t *state     = &p_w_volume_st;
+   gfx_widget_volume_release(mpsc_stack_drain(&volume_pending));
+
+   /* Kill all running animations */
+   gfx_animation_kill_widget_by_tag(&state->tag);
+
+   state->alpha = 0.0f;
+}
+
+static bool gfx_widget_volume_visible(void)
+{
+   gfx_widget_volume_state_t *state = &p_w_volume_st;
+   return state->alpha > 0.0f;
+}
+
+const gfx_widget_t gfx_widget_volume = {
+   NULL, /* init */
+   gfx_widget_volume_free,
+   gfx_widget_volume_context_reset,
+   gfx_widget_volume_context_destroy,
+   gfx_widget_volume_layout,
+   gfx_widget_volume_iterate,
+   gfx_widget_volume_frame,
+   gfx_widget_volume_visible
+};

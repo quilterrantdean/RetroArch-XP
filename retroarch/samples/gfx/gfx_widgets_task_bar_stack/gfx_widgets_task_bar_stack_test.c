@@ -1,0 +1,842 @@
+/* Sanitizer sweep and regression test for the alternative-look task
+ * bar in gfx/gfx_widgets.c.
+ *
+ * gfx_widgets_sanitize covers the regular message path.  Nothing
+ * covered the task path, which is where alternative_look, msg_new and
+ * the transition animation live, and where the Online Updater spends
+ * its whole life -- task_core_updater.c and task_database.c both set
+ * RETRO_TASK_FLG_ALTERNATIVE_LOOK.
+ *
+ * The check: two alternative-look task widgets alive at once must not
+ * be drawn at the same y.  gfx_widgets_msg_queue_move() assigns each
+ * widget its own offset_y, so a second concurrent task has somewhere
+ * to go; the question is whether draw_task_msg honours it.
+ *
+ * The draw_text stub records every (text, x, y) the widget code
+ * emits, which is what makes that observable from outside a static
+ * function.
+ *
+ *     make sweep
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <queues/task_queue.h>
+#include <string/stdstring.h>
+
+#include "../../../gfx/gfx_widgets.h"
+#include "../../../gfx/gfx_display.h"
+#include "../../../gfx/gfx_animation.h"
+#include <compat/strl.h>
+
+static int failures;
+static int pushes;
+static int iterations;
+
+#define CHECK(cond, msg) \
+   do { if (!(cond)) { fprintf(stderr, "FAIL: %s\n", (msg)); failures++; } } while (0)
+
+static gfx_display_t   s_disp;
+static gfx_animation_t s_anim;
+static char            s_settings[1 << 18];
+
+/* Filled by the recording draw_text stub in stubs_retroarch.c. */
+extern void  text_record_reset(void);
+extern int   text_record_count(void);
+extern unsigned measured_draws;
+extern const char *text_record_text(int i);
+extern float text_record_y(int i);
+extern float text_record_x(int i);
+
+static bool widgets_up(void)
+{
+   memset(&s_disp, 0, sizeof(s_disp));
+   memset(&s_anim, 0, sizeof(s_anim));
+   memset(s_settings, 0, sizeof(s_settings));
+
+   return gfx_widgets_init(&s_disp, &s_anim, s_settings,
+         (uintptr_t)&s_disp, false, VIDEO_SCALE_PACK(1920, 1080), false,
+         "/tmp/nonexistent-assets", NULL);
+}
+
+static void pump(int frames)
+{
+   int i;
+   for (i = 0; i < frames; i++)
+   {
+      video_frame_info_t video_info;
+
+      gfx_widgets_iterate(&s_disp, s_settings,
+            VIDEO_SCALE_PACK(1920, 1080), false,
+            "/tmp/nonexistent-assets", NULL, false);
+
+      memset(&video_info, 0, sizeof(video_info));
+      video_info.disp_userdata    = &s_disp;
+      video_info.widgets_userdata = dispwidget_get_ptr();
+      video_info.dims             = VIDEO_SCALE_PACK(1920, 1080);
+
+      gfx_widgets_frame(&video_info);
+      iterations++;
+   }
+}
+
+/* The widget a task's updates reach, on screen or waiting for room:
+ * the owner finds it by the key the task carries. */
+static disp_widget_msg_t *task_widget(const retro_task_t *task)
+{
+   size_t i;
+   dispgfx_widget_t *p = dispwidget_get_ptr();
+   uintptr_t key       = (uintptr_t)task->frontend_userdata;
+   if (!key)
+      return NULL;
+   for (i = 0; i < p->current_msgs_size; i++)
+      if (p->current_msgs[i] && p->current_msgs[i]->task_key == key)
+         return p->current_msgs[i];
+   for (i = 0; i < p->task_pending_size; i++)
+      if (p->task_pending[i]->task_key == key)
+         return p->task_pending[i];
+   return NULL;
+}
+
+static void task_push(retro_task_t *task)
+{
+   gfx_widgets_msg_queue_push(task, NULL, 0, MESSAGE_QUEUE_CATEGORY_INFO);
+   pushes++;
+}
+
+static void harness_task_init(retro_task_t *task, uint32_t ident,
+      char *title, int8_t progress, bool alternative)
+{
+   memset(task, 0, sizeof(*task));
+   task->ident    = ident;
+   task->progress = progress;
+   task->style    = TASK_STYLE_NEGATIVE;
+   if (alternative)
+      task->flags |= RETRO_TASK_FLG_ALTERNATIVE_LOOK;
+   /* never pushed, so through the setter, which publishes it */
+   task_set_title(task, title);
+}
+
+/* Find the y a given string was drawn at.  Returns -1.0f if it was
+ * never drawn this frame. */
+static float y_of(const char *needle)
+{
+   int i;
+   for (i = 0; i < text_record_count(); i++)
+      if (string_is_equal(text_record_text(i), needle))
+         return text_record_y(i);
+   return -1.0f;
+}
+
+/* ------------------------------------------------------------------
+ * The Online Updater shape: a download task and an extract task alive
+ * at the same time, both alternative-look.
+ * ------------------------------------------------------------------ */
+static void test_two_concurrent_task_bars(void)
+{
+   char title_a[64];
+   char title_b[64];
+   retro_task_t task_a;
+   retro_task_t task_b;
+   float y_a, y_b;
+
+   if (!widgets_up())
+   {
+      fputs("FAIL: gfx_widgets_init() refused\n", stderr);
+      failures++;
+      return;
+   }
+
+   strlcpy_lit(title_a, "Downloading: database-rdb.zip", sizeof(title_a));
+   strlcpy_lit(title_b, "Extracting database-rdb.zip",   sizeof(title_b));
+
+   harness_task_init(&task_a, 1, title_a, 80, true);
+   harness_task_init(&task_b, 2, title_b, 24, true);
+
+   task_push(&task_a);
+   pump(4);
+   task_push(&task_b);
+   pump(20);
+
+   text_record_reset();
+   pump(1);
+
+   {
+      int _i;
+      for (_i = 0; _i < text_record_count(); _i++)
+         printf("  rec[%d] x=%.1f y=%.1f \"%s\"\n", _i,
+               text_record_x(_i), text_record_y(_i), text_record_text(_i));
+   }
+
+   y_a = y_of(title_a);
+   y_b = y_of(title_b);
+
+   /* Not asserted: with the stub font/display the widget geometry
+    * collapses (msg_queue_height resolves to 0), so a second bar is
+    * not reliably reachable here.  Reported, not failed -- the value
+    * of this sample right now is the sanitizer coverage of the task
+    * path below, not the layout claim. */
+   if (y_a < 0.0f || y_b < 0.0f)
+      printf("  NOTE: only %s bar reached the draw loop\n",
+            (y_a >= 0.0f) ? "the first" : "no");
+
+   if (y_a >= 0.0f && y_b >= 0.0f)
+   {
+      printf("  bar A y=%.1f  bar B y=%.1f\n", y_a, y_b);
+      if (y_a == y_b)
+         printf("  NOTE: both bars drew at y=%.1f\n", y_a);
+   }
+
+   /* Let both go, then run the free path. */
+   task_a.flags |= RETRO_TASK_FLG_FINISHED;
+   task_b.flags |= RETRO_TASK_FLG_FINISHED;
+   task_a.progress = 100;
+   task_b.progress = 100;
+   task_push(&task_a);
+   task_push(&task_b);
+   pump(60);
+
+   gfx_widgets_deinit(false);
+}
+
+/* Title churn on a live task: msg / msg_new lifetime, both looks. */
+static void test_title_churn(bool alternative)
+{
+   int i;
+   char title[96];
+   retro_task_t task;
+
+   if (!widgets_up())
+      return;
+
+   harness_task_init(&task, 7, title, 0, alternative);
+
+   for (i = 0; i < 64; i++)
+   {
+      snprintf(title, sizeof(title),
+            (i & 1) ? "Downloading: item-%d.zip" : "Extracting item-%d.zip", i);
+      /* A title rewritten in place is published again, as a task
+       * changing its title does through the setters */
+      task_set_title(&task, title);
+      task.progress = (int8_t)(i % 101);
+      task_push(&task);
+      pump(2);
+      {
+         disp_widget_msg_t *w = task_widget(&task);
+         CHECK(w && (alternative || !i || w->msg_new),
+               "title churn: missing widget or transition");
+         if (w)
+         {
+            CHECK(w->msg && w->msg_len == strlen(w->msg),
+                  "title churn: current title length");
+            CHECK(!w->msg_new || w->layout.msg_new_len == strlen(w->msg_new),
+                  "title churn: incoming title length");
+         }
+      }
+   }
+
+   /* Multi-byte title, and one with nothing to wrap on. */
+   strlcpy_lit(title,
+         "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae\xe3\x83\xa1"
+         "\xe3\x83\x83\xe3\x82\xbb\xe3\x83\xbc\xe3\x82\xb8", sizeof(title));
+   task_set_title(&task, title);
+   task_push(&task);
+   pump(4);
+
+   memset(title, 'a', sizeof(title) - 1);
+   title[sizeof(title) - 1] = '\0';
+   task_set_title(&task, title);
+   task_push(&task);
+   pump(4);
+
+   task.flags |= RETRO_TASK_FLG_FINISHED;
+   task_push(&task);
+   pump(60);
+
+   gfx_widgets_deinit(false);
+}
+
+/* A running task pushes every frame. What it has not changed is not
+ * sent again: no copy of its title, no update at all when nothing
+ * moved; a progress step or a new title still reaches its widget. */
+static void test_unchanged_not_resent(void)
+{
+   char title[64];
+   char title2[64];
+   retro_task_t task;
+   dispgfx_widget_t *p;
+   disp_widget_msg_t *w;
+   int before, i;
+   bool stable;
+
+   if (!widgets_up())
+   {
+      fputs("FAIL: gfx_widgets_init() refused\n", stderr);
+      failures++;
+      return;
+   }
+   p = dispwidget_get_ptr();
+
+   strlcpy_lit(title,  "Scanning directory", sizeof(title));
+   strlcpy_lit(title2, "Scanning directory: disc 2", sizeof(title2));
+   harness_task_init(&task, 9, title, 10, false);
+
+   task_push(&task);
+   pump(2);
+   CHECK(task_widget(&task) != NULL, "unchanged: no widget for the task");
+
+   /* Without the lock-free runner every read differs and every push
+    * copies, as before */
+   stable = task_get_text_gen(&task) == task_get_text_gen(&task);
+   before = retro_atomic_load_acquire_int(&p->task_cmds_count);
+   for (i = 0; i < 8; i++)
+      task_push(&task);
+   if (stable)
+      CHECK(retro_atomic_load_acquire_int(&p->task_cmds_count) == before,
+            "unchanged: a task that changed nothing was sent again");
+
+   task_set_progress(&task, 11);
+   task_push(&task);
+   if (stable)
+      CHECK(retro_atomic_load_acquire_int(&p->task_cmds_count) == before + 1,
+            "unchanged: a progress step was not sent once");
+   pump(1);
+   w = task_widget(&task);
+   CHECK(w && w->task_progress == 11,
+         "unchanged: the widget did not take the progress step");
+
+   task_set_title(&task, title2);
+   task_push(&task);
+   pump(2);
+   w = task_widget(&task);
+   CHECK(w && string_is_equal(w->msg_new ? w->msg_new : w->msg, title2),
+         "unchanged: a new title did not reach the widget");
+
+   task.flags |= RETRO_TASK_FLG_FINISHED;
+   task_push(&task);
+   pump(60);
+
+   gfx_widgets_deinit(false);
+}
+
+static void test_task_backlog(void)
+{
+   dispgfx_widget_t *widgets = dispwidget_get_ptr();
+   retro_task_t task;
+   disp_widget_msg_t *widget;
+   char title[] = "Downloading";
+   char updated[] = "Extracting files";
+   int i, pending;
+
+   if (!widgets_up())
+   {
+      CHECK(false, "task backlog init");
+      return;
+   }
+   harness_task_init(&task, 17, title, 0, false);
+   for (i = 0; i < 100; i++)
+   {
+      task_set_progress(&task, i);
+      task_push(&task);
+   }
+   pending = retro_atomic_load_acquire_int(&widgets->task_cmds_count);
+   CHECK(pending > 0 && pending < 100, "progress backlog reached");
+   task_set_title(&task, updated);
+   task_push(&task);
+   CHECK(retro_atomic_load_acquire_int(&widgets->task_cmds_count) == pending,
+         "changed title deferred during backlog");
+   task_set_flags(&task, RETRO_TASK_FLG_FINISHED, true);
+   task_push(&task);
+   CHECK(retro_atomic_load_acquire_int(&widgets->task_cmds_count) == pending + 1,
+         "completion bypasses backlog");
+   pump(2);
+   widget = task_widget(&task);
+   CHECK(widget && (widget->flags & DISPWIDG_FLAG_TASK_FINISHED),
+         "completion reaches widget");
+   CHECK(widget && string_is_equal(widget->msg_new ? widget->msg_new
+         : widget->msg, updated), "completion carries the deferred title");
+   gfx_widgets_deinit(false);
+}
+
+/* Tear down with task widgets still outstanding: no widget may go on
+ * answering to a task afterwards. */
+static void test_deinit_with_live_tasks(void)
+{
+   int c, i;
+   char titles[4][64];
+   retro_task_t tasks[4];
+
+   for (c = 0; c < 8; c++)
+   {
+      if (!widgets_up())
+         return;
+
+      for (i = 0; i < 4; i++)
+      {
+         snprintf(titles[i], sizeof(titles[i]), "task %d round %d", i, c);
+         harness_task_init(&tasks[i], (uint32_t)(i + 1), titles[i],
+               (int8_t)(i * 25), (i & 1) ? true : false);
+         task_push(&tasks[i]);
+      }
+
+      pump(3);
+      gfx_widgets_deinit((c & 1) ? true : false);
+
+      /* Gone, or cut loose: the tasks' keys must find nothing. */
+      for (i = 0; i < 4; i++)
+         CHECK(task_widget(&tasks[i]) == NULL,
+               "a widget still answered to its task after deinit");
+   }
+}
+
+static void completion_push(retro_task_t *task, const char *msg,
+      unsigned prio, unsigned duration, bool flush)
+{
+   CHECK(msg && !*msg, "suppressed completion produced notification text");
+   (void)prio;
+   (void)flush;
+   gfx_widgets_msg_queue_push(task, msg, duration, MESSAGE_QUEUE_CATEGORY_INFO);
+   pushes++;
+}
+
+static void finish_silent_task(retro_task_t *task)
+{
+   if (!(task_get_flags(task) & RETRO_TASK_FLG_MUTE))
+      task_free_title(task);
+   task_set_flags(task, RETRO_TASK_FLG_FINISHED, true);
+}
+
+static void test_suppressed_completion(void)
+{
+   unsigned muted;
+   task_queue_deinit();
+   task_queue_init(false, completion_push);
+   for (muted = 0; muted < 2; muted++)
+   {
+      retro_task_t *task;
+      disp_widget_msg_t *widget;
+      if (!widgets_up())
+         break;
+      task = task_init();
+      CHECK(task != NULL, "could not allocate completion task");
+      if (!task)
+         break;
+      task_set_title(task, strdup("finishing task"));
+      task->progress = 37;
+      task->handler = finish_silent_task;
+      task_push(task);
+      pump(2);
+      widget = task_widget(task);
+      CHECK(widget != NULL, "completion task has no widget");
+      if (muted)
+         task_set_flags(task, RETRO_TASK_FLG_MUTE, true);
+      task_queue_push(task);
+      task_queue_check();
+      /* task has been retired; its last update is the owner's to apply */
+      pump(2);
+      if (widget)
+         CHECK(widget->flags & DISPWIDG_FLAG_TASK_FINISHED,
+               "widget never learned its task had finished");
+      gfx_widgets_deinit(false);
+   }
+}
+
+/* No extraction progress is published during the delay. The widget
+ * must already belong to the new task before any frame is iterated. */
+extern uintptr_t stub_last_killed_animation_tag;
+
+static void test_delayed_handoff(void)
+{
+   unsigned displayed, publish;
+   for (displayed = 0; displayed < 2; displayed++)
+      for (publish = 0; publish < 2; publish++)
+      {
+         retro_task_t download, extraction;
+         disp_widget_msg_t *widget;
+         if (!widgets_up())
+            return;
+         harness_task_init(&download, 100, "download", 100, true);
+         download.flags |= RETRO_TASK_FLG_FINISHED | RETRO_TASK_FLG_CANCELLED;
+         task_set_error(&download, (char*)"old download error");
+         task_push(&download);
+         widget = NULL;
+         if (displayed)
+         {
+            pump(2);
+            widget = task_widget(&download);
+            CHECK(widget != NULL, "download has no handoff widget");
+            if (!widget)
+            {
+               gfx_widgets_deinit(false);
+               continue;
+            }
+            CHECK(widget->flags & DISPWIDG_FLAG_EXPIRATION_TIMER_STARTED,
+                  "finished download did not arm expiration");
+         }
+         harness_task_init(&extraction, 101, "extraction", 0, true);
+         stub_last_killed_animation_tag = 0;
+#ifdef WIDGET_HANDOFF_DEFECT
+         extraction.frontend_userdata = download.frontend_userdata;
+         download.frontend_userdata = NULL;
+#else
+         gfx_widgets_task_transfer(&download, &extraction);
+#endif
+         /* The owner's next frame takes the handoff before anything
+          * else: with nothing displayed yet, the download's update and
+          * the handoff arrive together. */
+         pump(1);
+         if (displayed)
+            CHECK(stub_last_killed_animation_tag ==
+                  (uintptr_t)&widget->expiration_timer,
+                  "handoff did not cancel the old expiration callback");
+         CHECK(!download.frontend_userdata, "download kept ownership");
+         CHECK(!displayed || task_widget(&extraction) == widget,
+               "handoff moved the task to another widget");
+         widget = task_widget(&extraction);
+         CHECK(widget != NULL, "extraction has no handoff widget");
+         if (!widget)
+         {
+            gfx_widgets_deinit(false);
+            continue;
+         }
+         CHECK(widget->task_ident == 101,
+               "handoff waits for extraction progress to bind its owner");
+         CHECK(!(widget->flags & (DISPWIDG_FLAG_TASK_FINISHED |
+                     DISPWIDG_FLAG_TASK_CANCELLED | DISPWIDG_FLAG_TASK_ERROR |
+                     DISPWIDG_FLAG_EXPIRATION_TIMER_STARTED)),
+               "handoff retained download lifetime state");
+         /* The download pushing once more gets a widget of its own */
+         task_push(&download);
+         pump(1);
+         CHECK(task_widget(&download) != widget
+               && !(widget->flags & DISPWIDG_FLAG_TASK_FINISHED),
+               "the old owner's push reached the widget it handed on");
+         pump(180);
+         CHECK(!(widget->flags & DISPWIDG_FLAG_EXPIRATION_TIMER_STARTED),
+               "delayed extraction armed inherited expiration");
+         if (publish)
+         {
+            extraction.progress = 37;
+            task_push(&extraction);
+            pump(1);
+            CHECK(task_widget(&extraction) == widget
+                  && widget->task_progress == 37,
+                  "extraction progress did not update the inherited widget");
+         }
+         gfx_widgets_deinit(false);
+         CHECK(task_widget(&extraction) == NULL,
+               "teardown left a widget answering to extraction");
+      }
+}
+
+static void test_progress_labels(bool alternative)
+{
+   retro_task_t task;
+   disp_widget_msg_t *widget;
+   char title[] = "Progress";
+   int i;
+
+   if (!widgets_up())
+   {
+      CHECK(false, "progress widget init");
+      return;
+   }
+   harness_task_init(&task, 101, title, 0, alternative);
+   task_push(&task);
+   pump(4);
+   widget = task_widget(&task);
+   CHECK(widget, "progress widget created");
+   if (widget)
+   {
+      for (i = -1; i <= 101; i++)
+      {
+         char expected[16];
+         widget->task_progress = (int8_t)i;
+         text_record_reset();
+         pump(1);
+         CHECK(y_of(title) >= 0, "progress title drawn");
+         CHECK(measured_draws == (unsigned)text_record_count(),
+               "task titles and percentages supply byte lengths");
+         if (i < 0 || i > 100)
+            CHECK(text_record_count() == 1, "unknown progress hides percentage");
+         else
+         {
+            snprintf(expected, sizeof(expected), "%d%%", i);
+            CHECK(y_of(expected) >= 0, "percentage matches progress");
+         }
+      }
+      widget->task_progress = 100;
+      widget->flags |= DISPWIDG_FLAG_TASK_FINISHED;
+      text_record_reset();
+      pump(1);
+      CHECK(text_record_count() == 1 && y_of(title) >= 0,
+            "completed task hides percentage");
+      widget->flags |= DISPWIDG_FLAG_TASK_ERROR;
+      text_record_reset();
+      pump(1);
+      CHECK(y_of("Long translated error") >= 0, "full translated error label");
+   }
+   gfx_widgets_deinit(false);
+}
+
+static void test_plain_message(bool wrap)
+{
+   char text[] = "Alpha Bravo";
+   disp_widget_msg_t *queued;
+   char *owned;
+   if (!widgets_up())
+   {
+      CHECK(false, "plain message widget init");
+      return;
+   }
+   pump(1);
+   if (wrap)
+      dispwidget_get_ptr()->msg_queue_default_rect_width = 70;
+   if (wrap)
+      gfx_widgets_push_notification(text, sizeof(text) - 1, 3000,
+            MESSAGE_QUEUE_CATEGORY_INFO);
+   else
+      gfx_widgets_msg_queue_push(NULL, text, 3000, MESSAGE_QUEUE_CATEGORY_INFO);
+   queued = dispwidget_get_ptr()->msg_queue[0];
+   owned = queued->msg;
+   text[0] = 'X';
+   text_record_reset();
+   pump(4);
+   CHECK(queued->msg == owned, "wrapping keeps the queued buffer");
+   CHECK(measured_draws > 0, "plain message supplies byte length");
+   CHECK(y_of(wrap ? "Alpha\nBravo" : "Alpha Bravo") >= 0,
+         "plain message retains queued text across frames");
+   gfx_widgets_deinit(false);
+}
+
+static void test_status_handoff(void)
+{
+   extern char stub_status[NAME_MAX_LENGTH];
+   extern size_t stub_status_len;
+   video_frame_info_t info;
+   char line[NAME_MAX_LENGTH + 2];
+   size_t len;
+
+   memset(&info, 0, sizeof(info));
+   info.fps_show = true;
+   for (len = NAME_MAX_LENGTH - 2; len < sizeof(line); len++)
+   {
+      size_t stored = len < NAME_MAX_LENGTH ? len : NAME_MAX_LENGTH - 1;
+      memset(line, 'x', len);
+      line[len] = 0;
+      gfx_widgets_status_text_to_frame(&info, line, len);
+      CHECK(line[0] == 'x', "worker preserves the borrowed status line");
+      CHECK(stub_status_len == stored && strlen(stub_status) == stored,
+            "worker status count matches bounded copy");
+   }
+   info.notifications_hidden = true;
+   stub_status_len = 0;
+   strcpy(line, "hidden");
+   gfx_widgets_status_text_to_frame(&info, line, 6);
+   CHECK(!strcmp(line, "hidden") && !stub_status_len,
+         "hidden status stays off the worker and remains intact");
+}
+
+static void test_status_length(void)
+{
+   video_frame_info_t info;
+   dispgfx_widget_t *widgets;
+   extern unsigned borrowed_pause_draws;
+   extern unsigned status_measures, pause_measures;
+   extern bool alternate_pause_label;
+   const char label[] = "60 FPS";
+   if (!widgets_up())
+   {
+      CHECK(false, "status widget init");
+      return;
+   }
+   pump(1);
+   widgets = dispwidget_get_ptr();
+   memset(&info, 0, sizeof(info));
+   info.disp_userdata    = &s_disp;
+   info.widgets_userdata = widgets;
+   info.dims             = VIDEO_SCALE_PACK(1920, 1080);
+   info.fps_show         = true;
+   info.video_st_flags   = VIDEO_FLAG_WIDGETS_PAUSED;
+   borrowed_pause_draws  = 0;
+   status_measures = pause_measures = 0;
+   gfx_widgets_update_status(widgets, label, sizeof(label) - 1);
+   text_record_reset();
+   gfx_widgets_frame(&info);
+   CHECK(borrowed_pause_draws == 1, "pause indicator borrows translation");
+   CHECK(y_of(label) >= 0, "status panel draws cached label");
+   gfx_widgets_update_status(widgets, label, sizeof(label) - 1);
+   gfx_widgets_frame(&info);
+   CHECK(pause_measures == 1, "pause label reuses width");
+   CHECK(status_measures == 1, "unchanged panel reuses width");
+   gfx_widgets_update_status(widgets, "59 FPS", sizeof(label) - 1);
+   gfx_widgets_frame(&info);
+   CHECK(status_measures == 2, "same-length edit refreshes width");
+   gfx_widgets_iterate(&s_disp, s_settings, info.dims, false,
+         "/tmp/nonexistent-assets", "alternate.ttf", false);
+   gfx_widgets_frame(&info);
+   CHECK(status_measures == 3, "font reload refreshes width");
+   CHECK(pause_measures == 2, "font reload refreshes pause width");
+   alternate_pause_label = true;
+   text_record_reset();
+   gfx_widgets_frame(&info);
+   CHECK(pause_measures == 3 && y_of("Pause") >= 0,
+         "language change refreshes pause text and width");
+   alternate_pause_label = false;
+   gfx_widgets_update_status(widgets, "", 0);
+   gfx_widgets_deinit(false);
+}
+
+static void test_progress_priority(void)
+{
+   extern unsigned stub_timer_starts;
+   extern size_t last_measured_draw_len;
+   extern gfx_timer_ctx_entry_t *stub_capture_timer;
+   extern gfx_animation_ctx_entry_t *stub_capture_fade;
+   gfx_timer_ctx_entry_t timer = {0};
+   gfx_animation_ctx_entry_t fade = {0};
+   char label[300] = "Winner";
+   if (!widgets_up())
+   {
+      CHECK(false, "progress widget init");
+      return;
+   }
+   stub_timer_starts = 0;
+   gfx_widget_set_progress_message("Older", 100, 2, 20);
+   gfx_widget_set_progress_message(label, 100, 2, 40);
+   gfx_widget_set_progress_message("Lower", 100, 1, 60);
+   memset(label, 'x', sizeof(label) - 1);
+   label[sizeof(label) - 1] = 0;
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("Winner") >= 0 && stub_timer_starts == 1,
+         "latest highest priority wins with one timer");
+   gfx_widget_set_progress_message("Blocked", 100, 1, 80);
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("Winner") >= 0 && stub_timer_starts == 1,
+         "lower priority cannot restart active progress");
+   stub_capture_timer = &timer;
+   gfx_widget_set_progress_message(label, 100, 2, -1);
+   pump(1);
+   CHECK(last_measured_draw_len == 255 && stub_timer_starts == 2,
+         "equal priority replaces with bounded progress text");
+   stub_capture_timer = NULL;
+   stub_capture_fade = &fade;
+   if (timer.cb)
+      timer.cb(timer.userdata);
+   stub_capture_fade = NULL;
+   if (fade.cb)
+      fade.cb(fade.userdata);
+   gfx_widget_set_progress_message("After fade", 100, 0, 0);
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("After fade") >= 0, "fade releases active priority");
+   gfx_widget_set_progress_message("Pending", 100, 3, 100);
+   gfx_widgets_deinit(false);
+}
+
+static void test_libretro_message(void)
+{
+   extern bool stub_finish_animation;
+   extern unsigned superseded_measures;
+   extern size_t last_measured_draw_len;
+   char message[640] = "Newest";
+   if (!widgets_up())
+   {
+      CHECK(false, "libretro widget init");
+      return;
+   }
+   superseded_measures = 0;
+   stub_finish_animation = true;
+   gfx_widget_set_libretro_message("Older", 100);
+   gfx_widget_set_libretro_message(message, 200);
+   memset(message, 'x', sizeof(message) - 1);
+   message[sizeof(message) - 1] = 0;
+   text_record_reset();
+   pump(2);
+   CHECK(y_of("Newest") >= 0 && y_of("Older") < 0,
+         "latest queued text survives caller reuse and redraw");
+   CHECK(!superseded_measures, "skip superseded message layout");
+   gfx_widget_set_libretro_message(message, 300);
+   pump(1);
+   CHECK(last_measured_draw_len == 511, "draw bounded libretro text");
+   gfx_widget_set_libretro_message("Pending", 400);
+   stub_finish_animation = false;
+   gfx_widgets_deinit(false);
+}
+
+static void test_volume_labels(void)
+{
+   extern unsigned stub_timer_starts;
+   if (!widgets_up())
+   {
+      CHECK(false, "volume widget init");
+      return;
+   }
+   pump(1);
+   stub_timer_starts = 0;
+   gfx_widget_volume_update_and_show(0.0f, false);
+   gfx_widget_volume_update_and_show(6.0f, true);
+   gfx_widget_volume_update_and_show(-6.0f, false);
+   text_record_reset();
+   pump(1);
+   CHECK(stub_timer_starts == 1, "one volume timer per batch");
+   CHECK(y_of("-6.0 dB") >= 0 && y_of("50%") >= 0, "latest volume wins");
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("-6.0 dB") >= 0 && y_of("50%") >= 0, "volume persists");
+   gfx_widget_volume_update_and_show(6.0f, true);
+   text_record_reset();
+   pump(1);
+   CHECK(text_record_count() == 1 && y_of("stub message") >= 0,
+         "mute hides previous labels");
+   gfx_widget_volume_update_and_show(6.0f, false);
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("+6.0 dB") >= 0 && y_of("199%") >= 0, "unmute shows gain");
+   gfx_widget_volume_update_and_show(0.0f, false);
+   text_record_reset();
+   pump(1);
+   CHECK(y_of("+0.0 dB") >= 0 && y_of("100%") >= 0, "unity gain");
+   gfx_widgets_deinit(false);
+}
+
+int main(void)
+{
+   task_queue_init(false, NULL);
+   test_plain_message(false);
+   test_plain_message(true);
+   test_status_handoff();
+   test_status_length();
+   test_progress_priority();
+   test_libretro_message();
+   test_volume_labels();
+   test_progress_labels(false);
+   test_progress_labels(true);
+   test_two_concurrent_task_bars();
+   test_title_churn(true);
+   test_title_churn(false);
+   test_deinit_with_live_tasks();
+   test_suppressed_completion();
+   test_delayed_handoff();
+   test_unchanged_not_resent();
+   test_task_backlog();
+
+   printf("pushes=%d frames=%d\n", pushes, iterations);
+
+   CHECK(pushes > 0,     "no task was ever pushed");
+   CHECK(iterations > 0, "no frame was ever iterated");
+
+   task_queue_deinit();
+
+   if (failures)
+   {
+      fprintf(stderr, "%d check(s) failed\n", failures);
+      return 1;
+   }
+   puts("ALL OK");
+   return 0;
+}

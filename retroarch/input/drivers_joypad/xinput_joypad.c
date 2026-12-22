@@ -1,0 +1,540 @@
+/*  RetroArch - A frontend for libretro.
+ *  Copyright (C) 2013-2015 - pinumbernumber
+ *  Copyright (C) 2011-2020 - Daniel De Matteis
+ *
+ *  RetroArch is free software: you can redistribute it and/or modify it under the terms
+ *  of the GNU General Public License as published by the Free Software Found-
+ *  ation, either version 3 of the License, or (at your option) any later version.
+ *
+ *  RetroArch is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+ *  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+ *  PURPOSE.  See the GNU General Public License for more details.
+ *
+ *  You should have received a copy of the GNU General Public License along with RetroArch.
+ *  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/* Support 360 controllers on Windows.
+ * Said controllers do show under DInput but they have limitations in this mode;
+ * The triggers are combined rather than separate and it is not possible to use
+ * the guide button.
+ *
+ * Some wrappers for other controllers also simulate xinput (as it is easier to implement)
+ * so this may be useful for those also.
+ **/
+#include <stdlib.h>
+#include <stddef.h>
+#include <string.h>
+
+#include <boolean.h>
+#include <retro_inline.h>
+#include <compat/strl.h>
+#include <dynamic/dylib.h>
+
+#ifdef HAVE_CONFIG_H
+#include "../../config.h"
+#endif
+
+#include "../../config.def.h"
+
+#include "../../tasks/tasks_internal.h"
+#include "../input_driver.h"
+#include "../include/input_pad_view.h"
+
+#include "../../verbosity.h"
+
+#ifndef __XINPUT_JOYPAD_H
+#define __XINPUT_JOYPAD_H
+
+#include <stdint.h>
+#include <boolean.h>
+#include <retro_common_api.h>
+
+#if defined(__WINRT__)
+#include <Xinput.h>
+#endif
+
+/* Check if the definitions do not already exist.
+ * Official and mingw xinput headers have different include guards.
+ * Windows 10 API version doesn't have an include guard at all and just uses #pragma once instead
+ */
+#if ((!_XINPUT_H_) && (!__WINE_XINPUT_H)) && !defined(__WINRT__) && !defined(_XBOX)
+
+#define XINPUT_GAMEPAD_DPAD_UP          0x0001
+#define XINPUT_GAMEPAD_DPAD_DOWN        0x0002
+#define XINPUT_GAMEPAD_DPAD_LEFT        0x0004
+#define XINPUT_GAMEPAD_DPAD_RIGHT       0x0008
+#define XINPUT_GAMEPAD_START            0x0010
+#define XINPUT_GAMEPAD_BACK             0x0020
+#define XINPUT_GAMEPAD_LEFT_THUMB       0x0040
+#define XINPUT_GAMEPAD_RIGHT_THUMB      0x0080
+#define XINPUT_GAMEPAD_LEFT_SHOULDER    0x0100
+#define XINPUT_GAMEPAD_RIGHT_SHOULDER   0x0200
+#define XINPUT_GAMEPAD_A                0x1000
+#define XINPUT_GAMEPAD_B                0x2000
+#define XINPUT_GAMEPAD_X                0x4000
+#define XINPUT_GAMEPAD_Y                0x8000
+
+typedef struct
+{
+   uint16_t wButtons;
+   uint8_t  bLeftTrigger;
+   uint8_t  bRightTrigger;
+   int16_t  sThumbLX;
+   int16_t  sThumbLY;
+   int16_t  sThumbRX;
+   int16_t  sThumbRY;
+} XINPUT_GAMEPAD;
+
+typedef struct
+{
+   uint32_t       dwPacketNumber;
+   XINPUT_GAMEPAD Gamepad;
+} XINPUT_STATE;
+
+typedef struct
+{
+   uint16_t wLeftMotorSpeed;
+   uint16_t wRightMotorSpeed;
+} XINPUT_VIBRATION;
+
+#endif
+
+/* Guide constant is not officially documented. */
+#define XINPUT_GAMEPAD_GUIDE 0x0400
+
+#ifndef ERROR_DEVICE_NOT_CONNECTED
+#define ERROR_DEVICE_NOT_CONNECTED 1167
+#endif
+
+#endif
+
+typedef struct
+{
+   /* The pad as the poll left it, lent to the readers (input_pad_view.h):
+    * the buttons by their index, the d-pad as hat 0, axes 0-3 the
+    * sticks and 4 and 5 the triggers */
+   input_pad_view_t view;
+   bool         connected;
+} xinput_joypad_state;
+
+/* Function pointer, to be assigned with dylib_proc */
+typedef uint32_t (__stdcall *XInputGetStateEx_t)(uint32_t, XINPUT_STATE*);
+typedef uint32_t (__stdcall *XInputSetState_t)(uint32_t, XINPUT_VIBRATION*);
+
+/* TODO/FIXME - static globals */
+#if defined(HAVE_DYLIB) && !defined(__WINRT__)
+/* For xinput1_n.dll */
+static dylib_t g_xinput_dll = NULL;
+#endif
+/* Guide button may or may not be available */
+static bool g_xinput_guide_button_supported = false;
+static XInputSetState_t g_XInputSetState;
+static XInputGetStateEx_t g_XInputGetStateEx;
+#ifdef _XBOX1
+static XINPUT_FEEDBACK     g_xinput_rumble_states[4];
+#else
+static XINPUT_VIBRATION    g_xinput_rumble_states[4];
+#endif
+static xinput_joypad_state g_xinput_states[4];
+
+/* the rumble writer, shared with the hybrid driver */
+#include "xinput_rumble_writer.h"
+
+static unsigned xinput_hotplug_index = 0;
+static unsigned xinput_poll_counter  = 0;
+
+#ifndef __XINPUT_JOYPAD_INL_H
+#define __XINPUT_JOYPAD_INL_H
+
+#include <stdint.h>
+#include <boolean.h>
+#include <retro_common_api.h>
+
+#if defined(HAVE_DYLIB) && !defined(__WINRT__)
+static bool load_xinput_dll(void)
+{
+   const char *version = "1.4";
+   /* Find the correct path to load the DLL from.
+    * Usually this will be from the system directory,
+    * but occasionally a user may wish to use a third-party
+    * wrapper DLL (such as x360ce); support these by checking
+    * the working directory first.
+    *
+    * No need to check for existence as we will be checking dylib_load's
+    * success anyway.
+    */
+
+   g_xinput_dll = dylib_load("xinput1_4.dll");
+   if (!g_xinput_dll)
+   {
+      g_xinput_dll = dylib_load("xinput1_3.dll");
+      version = "1.3";
+   }
+
+   if (!g_xinput_dll)
+   {
+      RARCH_ERR("[XInput] Failed to load XInput. Ensure DirectX and controller drivers are up to date.\n");
+      return false;
+   }
+
+   RARCH_LOG("[XInput] Found XInput v%s.\n", version);
+   return true;
+}
+#endif
+
+static void xinput_joypad_make_view(input_pad_view_t *v,
+      const XINPUT_GAMEPAD *pad)
+{
+   unsigned buttons = pad->wButtons;
+   unsigned mapped;
+
+   /* A B X Y, shoulders, Start Back L3 R3. Guide already occupies
+    * bit 10 when the extended state function is available. */
+   mapped = ((buttons & 0xf000) >> 12)
+         | ((buttons & 0x0300) >> 4) | ((buttons & 0x00f0) << 2);
+#ifndef _XBOX
+   if (g_xinput_guide_button_supported)
+      mapped |= buttons & XINPUT_GAMEPAD_GUIDE;
+#endif
+   v->buttons.data[0] = mapped;
+   v->hats            = (uint16_t)(buttons & 0x000f);
+   v->axes[0]         = (pad->sThumbLX == -32768) ? -32767 : pad->sThumbLX;
+   v->axes[1]         = (pad->sThumbLY == -32768) ? -32767 : pad->sThumbLY;
+   v->axes[2]         = (pad->sThumbRX == -32768) ? -32767 : pad->sThumbRX;
+   v->axes[3]         = (pad->sThumbRY == -32768) ? -32767 : pad->sThumbRY;
+   /* a trigger, 0 to 255, as 0 to 32767 */
+   v->axes[4]         = (int16_t)(pad->bLeftTrigger  * 32767 / 255);
+   v->axes[5]         = (int16_t)(pad->bRightTrigger * 32767 / 255);
+}
+
+#endif
+
+static INLINE int pad_index_to_xuser_index(unsigned pad)
+{
+   return pad < DEFAULT_MAX_PADS
+      && g_xinput_states[pad].connected ? pad : -1;
+}
+
+static const char *xinput_joypad_name(unsigned pad)
+{
+   /* Generic 'XInput' instead of 'Xbox 360', because
+    * there are some other non-Xbox third party PC
+    * controllers */
+   static const char XBOX_CONTROLLER_NAME[] = "XInput Controller";
+   if (pad_index_to_xuser_index(pad) < 0)
+      return NULL;
+
+   /* On platforms without dinput support, no
+    * device-specific name is available
+    * > Have to use generic names instead */
+   return XBOX_CONTROLLER_NAME;
+}
+
+static void *xinput_joypad_init(void *data)
+{
+   int i, j;
+   XINPUT_STATE dummy_state;
+
+#if defined(HAVE_DYLIB) && !defined(__WINRT__)
+   if (!g_xinput_dll)
+      if (!load_xinput_dll())
+         goto error;
+
+   /* If we get here then an xinput DLL is correctly loaded.
+    * First try to load ordinal 100 (XInputGetStateEx).
+    */
+   g_XInputGetStateEx = (XInputGetStateEx_t)dylib_proc(
+         g_xinput_dll, (const char*)100);
+#elif defined(__WINRT__)
+   /* XInputGetStateEx is not available on WinRT */
+   g_XInputGetStateEx = NULL;
+#else
+   g_XInputGetStateEx = (XInputGetStateEx_t)XInputGetStateEx;
+#endif
+   g_xinput_guide_button_supported = true;
+
+   if (!g_XInputGetStateEx)
+   {
+      /* No ordinal 100. (Presumably a wrapper.) Load the ordinary
+       * XInputGetState, at the cost of losing guide button support.
+       */
+      g_xinput_guide_button_supported = false;
+#if defined(HAVE_DYLIB) && !defined(__WINRT__)
+      g_XInputGetStateEx = (XInputGetStateEx_t)dylib_proc(
+            g_xinput_dll, "XInputGetState");
+#else
+	  g_XInputGetStateEx = (XInputGetStateEx_t)XInputGetState;
+#endif
+
+      if (!g_XInputGetStateEx)
+      {
+         RARCH_ERR("[XInput] Failed to init: DLL is invalid or corrupt.\n");
+#if defined(HAVE_DYLIB) && !defined(__WINRT__)
+         dylib_close(g_xinput_dll);
+#endif
+         /* DLL was loaded but did not contain the correct function. */
+         goto error;
+      }
+      RARCH_WARN("[XInput] No guide button support.\n");
+   }
+
+#if defined(HAVE_DYLIB) && !defined(__WINRT__)
+   g_XInputSetState = (XInputSetState_t)dylib_proc(
+         g_xinput_dll, "XInputSetState");
+#else
+   g_XInputSetState = (XInputSetState_t)XInputSetState;
+#endif
+   if (!g_XInputSetState)
+   {
+      RARCH_ERR("[XInput] Failed to init: DLL is invalid or corrupt.\n");
+#if defined(HAVE_DYLIB) && !defined(__WINRT__)
+      dylib_close(g_xinput_dll);
+#endif
+      goto error; /* DLL was loaded but did not contain the correct function. */
+   }
+
+   /* Zero out the states. */
+   for (i = 0; i < 4; ++i)
+   {
+      memset(&g_xinput_states[i].view, 0, sizeof(g_xinput_states[i].view));
+      g_xinput_states[i].connected                    =
+         !(g_XInputGetStateEx(i, &dummy_state) == ERROR_DEVICE_NOT_CONNECTED);
+   }
+
+   if (     (!g_xinput_states[0].connected)
+         && (!g_xinput_states[1].connected)
+         && (!g_xinput_states[2].connected)
+         && (!g_xinput_states[3].connected))
+#ifdef __WINRT__
+      goto succeeded;
+#else
+      goto error;
+#endif
+
+   for (j = 0; j < MAX_USERS; j++)
+   {
+      const char *name = xinput_joypad_name(j);
+
+      if (pad_index_to_xuser_index(j) > -1)
+      {
+         /* TODO/FIXME - fill in VID/PID? */
+         int32_t vid          = 0;
+         int32_t pid          = 0;
+         input_autoconfigure_connect(
+               name,
+               NULL, NULL,
+               xinput_joypad.ident,
+               j,
+               vid,
+               pid);
+      }
+   }
+
+#ifdef __WINRT__
+succeeded:
+#endif
+#ifdef XINPUT_RUMBLE_THREAD
+   xinput_rumble_start();
+#endif
+
+   return (void*)-1;
+
+error:
+   return NULL;
+}
+
+static bool xinput_joypad_query_pad(unsigned pad)
+{
+   int xuser = pad_index_to_xuser_index(pad);
+   if (xuser > -1)
+      return g_xinput_states[xuser].connected;
+   return false;
+}
+
+static void xinput_joypad_destroy(void)
+{
+   int i;
+
+#ifdef XINPUT_RUMBLE_THREAD
+   /* before the function it calls is let go of */
+   xinput_rumble_stop();
+#endif
+
+   for (i = 0; i < 4; ++i)
+   {
+      memset(&g_xinput_states[i].view, 0, sizeof(g_xinput_states[i].view));
+      g_xinput_states[i].connected = false;
+   }
+
+#if defined(HAVE_DYLIB) && !defined(__WINRT__)
+   dylib_close(g_xinput_dll);
+
+   g_xinput_dll = NULL;
+#endif
+   g_XInputGetStateEx = NULL;
+   g_XInputSetState = NULL;
+}
+
+/* The pad on @port's view, read in the poll alone and the same until
+ * the next; NULL with no controller there */
+static const input_pad_view_t *xinput_joypad_view(unsigned port)
+{
+   int xuser = pad_index_to_xuser_index(port);
+   return (xuser < 0) ? NULL : &g_xinput_states[xuser].view;
+}
+
+static int32_t xinput_joypad_button(unsigned port, uint16_t joykey)
+{
+   const input_pad_view_t *v = xinput_joypad_view(port);
+   return v ? input_pad_view_button(v, joykey) : 0;
+}
+
+static void xinput_joypad_get_buttons(unsigned port, input_bits_t *state)
+{
+   const input_pad_view_t *v = xinput_joypad_view(port);
+   if (v)
+      *state = v->buttons;
+   else
+      BIT256_CLEAR_ALL_PTR(state);
+}
+
+static int16_t xinput_joypad_axis(unsigned port, uint32_t joyaxis)
+{
+   const input_pad_view_t *v = xinput_joypad_view(port);
+   return v ? input_pad_view_axis(v, joyaxis) : 0;
+}
+
+static int16_t xinput_joypad_state_func(
+      rarch_joypad_info_t *joypad_info,
+      const uint16_t *joykeys,
+      const uint32_t *joyaxes,
+      unsigned port)
+{
+   const input_pad_view_t *v = xinput_joypad_view(joypad_info->joy_idx);
+   return v ? input_pad_view_state(v, joypad_info, joykeys, joyaxes) : 0;
+}
+
+static void xinput_joypad_poll(void)
+{
+   unsigned i;
+   unsigned probe_port = 4;
+   bool scan_all = false;
+#ifdef __WINRT__
+   scan_all = true;
+   /* UWP can expose its first controllers after startup. */
+   for (i = 0; i < 4; i++)
+      if (g_xinput_states[i].connected)
+         scan_all = false;
+#endif
+
+   /* Fold the rotating hotplug probe into the normal read. */
+   if (++xinput_poll_counter >= 15)
+   {
+      xinput_poll_counter = 0;
+      /* Spend the probe on an idle slot. Live pads already get a read. */
+      for (i = 0; i < 4; i++)
+      {
+         unsigned slot = xinput_hotplug_index;
+         xinput_hotplug_index = (slot + 1) % 4;
+         if (!g_xinput_states[slot].connected)
+         {
+            probe_port = slot;
+            break;
+         }
+      }
+   }
+
+   for (i = 0; i < 4; i++)
+   {
+      DWORD status;
+      XINPUT_STATE tmp_xstate;
+      xinput_joypad_state *state = &g_xinput_states[i];
+
+      if (!state->connected && i != probe_port && !scan_all)
+         continue;
+
+      status = g_XInputGetStateEx(i, &tmp_xstate);
+      if (status == ERROR_SUCCESS)
+      {
+         xinput_joypad_make_view(&state->view, &tmp_xstate.Gamepad);
+         if (!state->connected)
+         {
+            state->connected = true;
+            input_autoconfigure_connect(xinput_joypad_name(i),
+                  NULL, NULL, xinput_joypad.ident, i, 0, 0);
+         }
+      }
+      else if (state->connected)
+      {
+         /* A transient error leaves the pad connected but unreadable. */
+         memset(&state->view, 0, sizeof(state->view));
+         if (status == ERROR_DEVICE_NOT_CONNECTED)
+         {
+            const char *name = xinput_joypad_name(i);
+            state->connected = false;
+            input_autoconfigure_disconnect(i, name);
+         }
+      }
+   }
+}
+
+static bool xinput_joypad_rumble(unsigned pad,
+      enum retro_rumble_effect effect, uint16_t strength)
+{
+   XINPUT_VIBRATION *state, prev;
+   int xuser = pad_index_to_xuser_index(pad);
+
+   if (xuser == -1)
+      return false;
+
+   state = &g_xinput_rumble_states[xuser];
+   prev  = *state;
+
+   /* Consider the low frequency (left) motor the "strong" one. */
+   if (effect == RETRO_RUMBLE_STRONG)
+      state->wLeftMotorSpeed  = strength;
+   else if (effect == RETRO_RUMBLE_WEAK)
+      state->wRightMotorSpeed = strength;
+
+   /* Rumble state unchanged? */
+   if (   (state->wLeftMotorSpeed  == prev.wLeftMotorSpeed)
+       && (state->wRightMotorSpeed == prev.wRightMotorSpeed))
+      return true;
+
+#ifdef XINPUT_RUMBLE_THREAD
+   /* noted here, written by the rumble writer */
+   if (xinput_rumble_writer)
+   {
+      retro_atomic_store_release_int(&xinput_rumble_want[xuser],
+            (int)(((uint32_t)state->wLeftMotorSpeed << 16)
+               | state->wRightMotorSpeed));
+      input_output_writer_wake(xinput_rumble_writer);
+      return g_XInputSetState != NULL;
+   }
+#endif
+
+   return g_XInputSetState && (g_XInputSetState(xuser, state) == ERROR_SUCCESS);
+}
+
+input_device_driver_t xinput_joypad = {
+   xinput_joypad_init,
+   xinput_joypad_query_pad,
+   xinput_joypad_destroy,
+   xinput_joypad_button,
+   xinput_joypad_state_func,
+   xinput_joypad_get_buttons,
+   xinput_joypad_axis,
+   xinput_joypad_poll,
+   xinput_joypad_rumble,
+   NULL, /* set_rumble_gain */
+   NULL, /* set_sensor_state */
+   NULL, /* get_sensor_input */
+   xinput_joypad_name,
+   "xinput",
+   NULL, /* get_bt_host */
+   NULL, /* set_bt_host */
+   NULL, /* survives_video */
+   NULL, /* set_player */
+   xinput_joypad_view
+};
