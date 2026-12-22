@@ -1,13 +1,16 @@
 name: Build mGBA Windows XP (Prescott)
 
+# A partir de cores/mgba, que ja tem as correcoes para o Windows XP.
+
 on:
   push:
     branches: [main, master]
     paths:
       - '.github/workflows/build-mgba-xp.yml'
       - 'cmake/toolchain-xp-prescott.cmake'
-      - 'scripts/patch_mgba_xp.py'
+      - 'cores/mgba/**'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -24,23 +27,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            git cmake ninja-build python3 binutils-mingw-w64-i686 \
+            git cmake ninja-build binutils-mingw-w64-i686 \
             gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 \
             mingw-w64-i686-dev
 
-      - name: Descarregar e aplicar patch XP no mGBA
-        run: |
-          git clone --depth 1 https://github.com/libretro/mgba.git mgba
-          echo "Commit mgba: $(git -C mgba rev-parse --short HEAD)"
-          python3 scripts/patch_mgba_xp.py mgba
-
       - name: Compilar mgba_libretro.dll
         run: |
-          cmake -S mgba -B mgba/build -G Ninja \
+          echo "Commit mgba upstream: $(cat cores/mgba.upstream)"
+          # Sem o git a vista, senao a versao do core seria o commit deste repo
+          export GIT_CEILING_DIRECTORIES="$PWD/cores"
+          cmake -S cores/mgba -B build-mgba -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/toolchain-xp-prescott.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
-            -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
+            -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG" \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" \
             -DLIBMGBA_ONLY=ON \
             -DBUILD_LIBRETRO=ON \
             -DUSE_ZLIB=OFF \
@@ -53,12 +53,12 @@ jobs:
             -DUSE_LUA=OFF \
             -DUSE_ELF=OFF \
             -DCMAKE_SHARED_LIBRARY_PREFIX=""
-          cmake --build mgba/build --parallel "$(nproc)"
+          cmake --build build-mgba --target mgba_libretro --parallel "$(nproc)"
 
       - name: Auditar mgba_libretro.dll para Windows XP
         run: |
           mkdir -p out
-          DLL="$(find mgba/build -name '*libretro.dll' | head -n 1)"
+          DLL="$(find build-mgba -name '*libretro.dll' | head -n 1)"
           test -n "$DLL"
           cp "$DLL" out/mgba_libretro.dll
           i686-w64-mingw32-objdump -p out/mgba_libretro.dll | sed -n '/The Import Tables/,$p' | head -n 300 > out/mgba-imports.txt

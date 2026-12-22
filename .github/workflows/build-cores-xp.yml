@@ -1,11 +1,19 @@
 name: Build Cores Windows XP (Prescott)
 
+# gpSP, Genesis Plus GX e Snes9x, a partir de cores/. As opcoes para o Pentium 4
+# Prescott estao no fim do makefile de cada core. O mGBA usa CMake e tem o seu
+# proprio workflow, build-mgba-xp.yml.
+
 on:
   push:
     branches: [main, master]
     paths:
       - '.github/workflows/build-cores-xp.yml'
+      - 'cores/gpsp/**'
+      - 'cores/genesis_plus_gx/**'
+      - 'cores/snes9x/**'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -18,28 +26,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: mgba
-            repo: https://github.com/libretro/mgba.git
-            dir: mgba
-            makefile: Makefile.libretro
-            extra: ""
           - name: gpsp
-            repo: https://github.com/libretro/gpsp.git
-            dir: gpsp
             makefile: Makefile
-            extra: ""
+            separador: ''
           - name: genesis_plus_gx
-            repo: https://github.com/libretro/Genesis-Plus-GX.git
-            dir: genesis_plus_gx
             makefile: Makefile.libretro
-            extra: ""
+            separador: ' '
           - name: snes9x
-            repo: https://github.com/libretro/snes9x.git
-            dir: snes9x
             makefile: libretro/Makefile
-            extra: "LTO="
+            separador: ' '
 
     steps:
+      - uses: actions/checkout@v4
+
       - name: Instalar dependencias MinGW i686
         run: |
           sudo apt-get update
@@ -48,40 +47,24 @@ jobs:
             gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 \
             mingw-w64-i686-dev
 
-      - name: Descarregar ${{ matrix.name }}
-        run: |
-          git clone --depth 1 "${{ matrix.repo }}" "${{ matrix.dir }}"
-          cd "${{ matrix.dir }}"
-          echo "Commit ${{ matrix.name }}: $(git rev-parse --short HEAD)"
-
-      - name: Ajustar Makefile para Windows XP SP3 e Prescott (-O2)
-        run: |
-          cat <<'EOF' >> "${{ matrix.dir }}/${{ matrix.makefile }}"
-
-          # --- Ajustes Windows XP SP3 (5.01) + Pentium 4 HT Prescott ---
-          CFLAGS += -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
-          CXXFLAGS += -O2 -march=prescott -mtune=prescott -msse3 -mfpmath=sse -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
-          LDFLAGS += -static-libgcc -static-libstdc++ -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1
-          EOF
-
       - name: Compilar ${{ matrix.name }}
         run: |
-          MF="${{ matrix.makefile }}"
-          MF_DIR="$(dirname "$MF")"
-          MF_NAME="$(basename "$MF")"
-          cd "${{ matrix.dir }}/$MF_DIR"
-          make -f "$MF_NAME" -j"$(nproc)" \
+          COMMIT="$(cat "cores/${{ matrix.name }}.upstream")"
+          echo "Commit ${{ matrix.name }} upstream: $COMMIT"
+          MF="cores/${{ matrix.name }}/${{ matrix.makefile }}"
+          # GIT_VERSION: o commit do core, que o RetroArch mostra, e nao o deste repo
+          make -C "$(dirname "$MF")" -f "$(basename "$MF")" -j"$(nproc)" \
             platform=win \
             ARCH=x86 \
             CC=i686-w64-mingw32-gcc-win32 \
             CXX=i686-w64-mingw32-g++-win32 \
             AR=i686-w64-mingw32-ar \
-            ${{ matrix.extra }}
+            GIT_VERSION="\"${{ matrix.separador }}${COMMIT:0:7}\""
 
       - name: Auditar DLL para Windows XP
         run: |
           mkdir -p out
-          DLL="$(find "${{ matrix.dir }}" -maxdepth 3 -name '*_libretro.dll' | head -n 1)"
+          DLL="$(find "cores/${{ matrix.name }}" -maxdepth 3 -name '*_libretro.dll' | head -n 1)"
           test -n "$DLL"
           cp "$DLL" out/
           OUT_DLL="out/$(basename "$DLL")"

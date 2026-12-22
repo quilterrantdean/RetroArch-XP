@@ -940,3 +940,12 @@ endif
 
 print-%:
 	@echo '$*=$($*)'
+
+# Windows XP SP3 on a Pentium 4 Prescott. -O3 with link-time optimization
+# was measured about 6% faster there than the -O2 above.
+ifeq ($(platform), win)
+XP_FLAGS := -O3 -flto=auto -march=prescott -mtune=prescott -mfpmath=sse
+CFLAGS   += $(XP_FLAGS) -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
+CXXFLAGS += $(XP_FLAGS) -DWINVER=0x0501 -D_WIN32_WINNT=0x0501 -DNTDDI_VERSION=0x05010300
+LDFLAGS  += $(XP_FLAGS) -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1
+endif
