@@ -69,6 +69,18 @@ jobs:
           rep('if (thread == NULL)',
               'XPTRACE("XPGETTID h=%p\\n", (void *)thread); if (thread == NULL)',
               'gettid')
+          rep('if (!state)',
+              'XPTRACE("XPINIT calloc %p\\n", (void*)state); if (!state)',
+              'init-calloc')
+          rep('state->semaphore = CreateSemaphoreA',
+              'XPTRACE("XPINIT cs ok\\n"); state->semaphore = CreateSemaphoreA',
+              'init-cs')
+          rep('cond->Ptr = state;',
+              'XPTRACE("XPINIT sem %p\\n", (void*)state->semaphore); cond->Ptr = state;',
+              'init-sem')
+          rep('xp_impl_InitializeConditionVariable(cond);',
+              'XPTRACE("XPINIT wrap-in\\n"); xp_impl_InitializeConditionVariable(cond); XPTRACE("XPINIT wrap-out\\n");',
+              'init-wrap')
           open(p, 'w').write(s)
           print('traces injectados OK')
           PYEOF
@@ -201,6 +213,11 @@ jobs:
               for t in ('XPINIT', 'XPSLEEP', 'XPWAKE', 'XPGETTID'):
                   cont[t] = sum(1 for l in traces if t in l)
               print('RESULTADO traces:', cont, flush=True)
+              for j, l in enumerate(linhas):
+                  if 'XPINIT' in l:
+                      for k in range(max(0, j-3), min(len(linhas), j+3)):
+                          print('RESULTADO CTX%d %s' % (k-j, linhas[k].rstrip('\r\n')), flush=True)
+                      break
               for i, l in enumerate(traces[-6:]):
                   print('RESULTADO TRACE%d %s' % (i, l), flush=True)
           try:
