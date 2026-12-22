@@ -113,7 +113,9 @@ def experimenta(pasta, core, jogo):
             return ra.poll() is not None or \
                 comando('GET_STATUS', True).startswith('GET_STATUS PLAYING')
         if not espera(a_correr, 90) or ra.poll() is not None:
-            return 'o jogo nao chegou a correr'
+            if ra.poll() is not None:
+                return 'o jogo nao chegou a correr (saiu com codigo %d)' % ra.returncode
+            return 'o jogo nao chegou a correr (pendurado)'
         time.sleep(3)
         antes = ecra()
         f1()
@@ -162,7 +164,14 @@ def main():
                 falhas += 1
                 print('::error title=%s::%s' % (core, erro))
                 with open(os.path.join(pasta, 'teste.cfg.log'), errors='replace') as f:
-                    print(''.join(f.readlines()[-60:]))
+                    linhas = f.readlines()[-40:]
+                print(''.join(linhas))
+                # O fim do log tambem vai em anotacoes: nem sempre se
+                # consegue ir buscar o log completo do job.
+                for linha in linhas:
+                    linha = linha.rstrip('\r\n').replace('%', '%25')
+                    if linha.strip():
+                        print('::notice::LOG %s::%s' % (core, linha))
     finally:
         subprocess.run(['wineserver', '-k'])
         xvfb.terminate()
