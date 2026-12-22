@@ -1,0 +1,173 @@
+/* Compatibilidade com o Windows XP para a build MinGW do Snes9x.
+ *
+ * A libstdc++ estatica que o MinGW actual traz foi compilada para o
+ * Vista ou superior: as suas condicoes de variavel usam as APIs
+ * ConditionVariable nativas e o GetThreadId, que so existem a partir
+ * do Windows Vista. Como o core nao usa threads C++ directamente, estas
+ * referencias so aparecem porque algum objecto da libstdc++ (ou do
+ * winpthreads) e puxado para a ligacao - e no XP real a DLL nem carrega:
+ * o loader falha com ERROR_PROC_NOT_FOUND ("The specified procedure
+ * could not be found"), mesmo antes de o core correr.
+ *
+ * Este ficheiro define essas cinco funcoes localmente, so com APIs que
+ * o XP tem, para que as referencias da libstdc++ liguem aqui em vez de
+ * criarem entradas na tabela de imports do kernel32. E ligado apenas
+ * na build platform=win (ver o bloco XP no fim do Makefile).
+ *
+ * As condicoes de variavel sao as de sempre: um semaforo conta os
+ * wakeups e um contador guarda quantas threads estao a espera, tudo
+ * sob uma seccao critica. Acordar a mais nao e problema (a especificacao
+ * permite wakeups espurios e quem espera volta a testar a sua
+ * condicao); perder um wakeup e que nao pode acontecer, e o desenho
+ * garante que nao acontece: o Wake deposita um token no semaforo
+ * sempre que ve algum waiter, e o token fica la mesmo que o waiter
+ * ainda nao esteja parado no Wait.
+ *
+ * Nao ha API de destruicao de uma ConditionVariable, por isso o estado
+ * alocado no Initialize nunca e libertado. Sao poucos bytes por
+ * variavel e os cores criam um punhado delas; e o preco de nao ter
+ * SRWLOCK no XP.
+ */
+
+#ifdef _WIN32
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdlib.h>
+
+/* Com _WIN32_WINNT=0x0501 os headers nao declaram CONDITION_VARIABLE
+ * (e so Vista+); a nossa versao tem a mesma forma - um unico ponteiro -
+ * que e o que a libstdc++ espera encontrar. */
+typedef struct xp_condition_variable
+{
+   PVOID Ptr;
+} xp_condition_variable_t;
+
+typedef struct xp_cv_state
+{
+   CRITICAL_SECTION lock;
+   HANDLE semaphore;
+   volatile LONG waiters;
+} xp_cv_state_t;
+
+VOID WINAPI InitializeConditionVariable(xp_condition_variable_t *cond)
+{
+   xp_cv_state_t *state = (xp_cv_state_t*)calloc(1, sizeof(xp_cv_state_t));
+   if (!state)
+   {
+      cond->Ptr = NULL;
+      return;
+   }
+   InitializeCriticalSection(&state->lock);
+   state->semaphore = CreateSemaphoreA(NULL, 0, 0x7fffffff, NULL);
+   if (!state->semaphore)
+   {
+      DeleteCriticalSection(&state->lock);
+      free(state);
+      cond->Ptr = NULL;
+      return;
+   }
+   cond->Ptr = state;
+}
+
+BOOL WINAPI SleepConditionVariableCS(xp_condition_variable_t *cond,
+      CRITICAL_SECTION *critical_section, DWORD timeout)
+{
+   xp_cv_state_t *state = (xp_cv_state_t*)cond->Ptr;
+   DWORD result;
+
+   if (!state)
+      return FALSE;
+
+   EnterCriticalSection(&state->lock);
+   state->waiters++;
+   LeaveCriticalSection(&state->lock);
+
+   LeaveCriticalSection(critical_section);
+   result = WaitForSingleObject(state->semaphore, timeout);
+   EnterCriticalSection(critical_section);
+
+   EnterCriticalSection(&state->lock);
+   state->waiters--;
+   LeaveCriticalSection(&state->lock);
+
+   return result == WAIT_OBJECT_0;
+}
+
+/* Acorda um token se houver quem espere. Devolve TRUE mesmo sem
+ * waiters: o comportamento de referencia e acordar ninguem e seguir. */
+static BOOL xp_cv_wake(xp_condition_variable_t *cond, LONG count)
+{
+   xp_cv_state_t *state = (xp_cv_state_t*)cond->Ptr;
+   LONG waiters;
+
+   if (!state)
+      return FALSE;
+
+   EnterCriticalSection(&state->lock);
+   waiters = state->waiters;
+   LeaveCriticalSection(&state->lock);
+
+   if (waiters <= 0)
+      return TRUE;
+   if (count > waiters)
+      count = waiters;
+   return ReleaseSemaphore(state->semaphore, count, NULL);
+}
+
+BOOL WINAPI WakeConditionVariable(xp_condition_variable_t *cond)
+{
+   return xp_cv_wake(cond, 1);
+}
+
+BOOL WINAPI WakeAllConditionVariable(xp_condition_variable_t *cond)
+{
+   return xp_cv_wake(cond, 0x7fffffff);
+}
+
+/* GetThreadId so existe a partir do Vista. Para a thread actual,
+ * GetCurrentThreadId (XP) devolve exactamente o mesmo valor. Para
+ * outra thread, pergunta ao ntdll com NtQueryInformationThread, que
+ * existe desde o NT4: a classe 0 (ThreadBasicInformation) traz o id
+ * da thread no campo UniqueThreadId. Se nada disto estiver disponivel,
+ * o valor do handle serve: handles vivos sao unicos dentro do processo. */
+typedef LONG (NTAPI *xp_nt_query_information_thread_t)(
+      HANDLE thread, ULONG information_class, PVOID information,
+      ULONG information_length, PULONG return_length);
+
+typedef struct xp_thread_basic_information
+{
+   LONG ExitStatus;
+   PVOID TebBaseAddress;
+   ULONG_PTR UniqueProcessId;
+   ULONG_PTR UniqueThreadId;
+   ULONG_PTR AffinityMask;
+   LONG BasePriority;
+   ULONG_PTR ServiceTableCookie;
+} xp_thread_basic_information_t;
+
+DWORD WINAPI GetThreadId(HANDLE thread)
+{
+   xp_thread_basic_information_t info;
+   xp_nt_query_information_thread_t query;
+   HMODULE ntdll;
+
+   if (thread == NULL)
+      return 0;
+   if (thread == GetCurrentThread())
+      return GetCurrentThreadId();
+
+   ntdll = GetModuleHandleA("ntdll.dll");
+   if (ntdll)
+   {
+      query = (xp_nt_query_information_thread_t)GetProcAddress(
+            ntdll, "NtQueryInformationThread");
+      if (query && query(thread, 0, &info, sizeof(info), NULL) == 0
+            && info.UniqueThreadId != 0)
+         return (DWORD)info.UniqueThreadId;
+   }
+
+   return (DWORD)(ULONG_PTR)thread;
+}
+
+#endif /* _WIN32 */

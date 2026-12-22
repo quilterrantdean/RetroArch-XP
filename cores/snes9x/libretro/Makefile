@@ -784,4 +784,13 @@ XP_FLAGS := -O2 -march=prescott -mtune=prescott -mfpmath=sse \
 CFLAGS   += $(XP_FLAGS)
 CXXFLAGS += $(XP_FLAGS)
 LDFLAGS  += -Wl,--major-subsystem-version,5 -Wl,--minor-subsystem-version,1
+
+# A libstdc++ estatica do MinGW refere APIs de condition variable e o
+# GetThreadId, que so existem a partir do Vista; sem isto a DLL nem
+# carrega no XP (ERROR_PROC_NOT_FOUND). xp_compat.c define essas cinco
+# funcoes com primitivas do XP. A regra acima ja expandiu $(OBJECTS),
+# por isso o objecto entra pela receita (expandida ao correr) e por um
+# pre-requisito extra, que e o que o constroi pela regra %.o: %.c.
+OBJECTS += xp_compat.o
+$(TARGET): xp_compat.o
 endif

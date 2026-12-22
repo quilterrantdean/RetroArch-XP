@@ -68,7 +68,11 @@ jobs:
           test -n "$DLL"
           cp "$DLL" out/
           OUT_DLL="out/$(basename "$DLL")"
-          BAD="$(i686-w64-mingw32-objdump -p "$OUT_DLL" | grep -iE 'GetTickCount64|bcrypt|SHGetKnownFolderPath|InitializeCriticalSectionEx|BCryptGenRandom|RegGetValueW|WSAPoll|inet_pton|inet_ntop|libwinpthread|libgcc_s|libstdc\+\+|ucrtbase|api-ms-win-|\s[a-zA-Z0-9_]+_s\s*$' || true)"
+          # Lista negra de simbolos/DLLs que o XP nao tem. As condition
+          # variables e o GetThreadId entraram aqui depois de o snes9x
+          # falhar a carregar no XP real com ERROR_PROC_NOT_FOUND por
+          # causa deles (a libstdc++ estatica os referencia).
+          BAD="$(i686-w64-mingw32-objdump -p "$OUT_DLL" | grep -iE 'GetTickCount64|GetThreadId|InitializeConditionVariable|SleepConditionVariableCS|WakeAllConditionVariable|WakeConditionVariable|InitOnceExecuteOnce|GetModuleHandleEx|QueryFullProcessImageName|GetFileInformationByHandleEx|GetSystemTimePreciseAsFileTime|FlsAlloc|EncodePointer|DecodePointer|bcrypt|SHGetKnownFolderPath|InitializeCriticalSectionEx|BCryptGenRandom|RegGetValueW|WSAPoll|inet_pton|inet_ntop|libwinpthread|libgcc_s|libstdc\+\+|ucrtbase|api-ms-win-|\s[a-zA-Z0-9_]+_s\s*$' || true)"
           {
             echo "=== Core: $(basename "$OUT_DLL") ==="
             ls -lh "$OUT_DLL"
@@ -81,6 +85,9 @@ jobs:
             echo ""
             echo "=== Simbolos/DLLs pos-XP ou *_s suspeitos ==="
             echo "${BAD:-NENHUM ENCONTRADO}"
+            echo ""
+            echo "=== Imports completos (scripts/xp_imports.py) ==="
+            python3 scripts/xp_imports.py "$OUT_DLL" || echo "(a lista de imports falhou)"
           } | tee "out/${{ matrix.name }}-xp-audit.txt"
           test -z "$BAD"
 
