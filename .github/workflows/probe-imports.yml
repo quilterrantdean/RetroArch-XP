@@ -52,7 +52,15 @@ jobs:
             CC=i686-w64-mingw32-gcc-win32 \
             CXX=i686-w64-mingw32-g++-win32 \
             AR=i686-w64-mingw32-ar \
-            GIT_VERSION="\"${{ matrix.separador }}${COMMIT:0:7}\""
+            GIT_VERSION="\"${{ matrix.separador }}${COMMIT:0:7}\"" 2>&1 | tee build.log
+
+      - name: Erros de compilacao de ${{ matrix.name }}
+        if: always()
+        run: |
+          test -f build.log || exit 0
+          grep -iE "error|undefined reference|multiple definition|No such file|No rule" build.log | head -n 20 | while read -r l; do echo "::error::$l"; done
+          echo "::notice::XPLOG ${{ matrix.name }} ultimas linhas:"
+          tail -n 12 build.log | while read -r l; do echo "::notice::XPLOG $l"; done
 
       - name: Despejar imports de ${{ matrix.name }}
         run: |
