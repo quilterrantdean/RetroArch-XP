@@ -69,8 +69,8 @@ jobs:
           rep('if (thread == NULL)',
               'XPTRACE("XPGETTID h=%p\\n", (void *)thread); if (thread == NULL)',
               'gettid')
-          rep('if (!state)',
-              'XPTRACE("XPINIT calloc %p\\n", (void*)state); if (!state)',
+          rep('if (!state)\n   {',
+              'XPTRACE("XPINIT calloc %p\\n", (void*)state); if (!state)\n   {',
               'init-calloc')
           rep('state->semaphore = CreateSemaphoreA',
               'XPTRACE("XPINIT cs ok\\n"); state->semaphore = CreateSemaphoreA',
