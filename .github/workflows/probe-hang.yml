@@ -63,8 +63,8 @@ jobs:
           rep('if (waiters <= 0)',
               'XPTRACE("XPWAKE waiters=%ld\\n", (long)waiters); if (waiters <= 0)',
               'wake-waiters')
-          rep('return ReleaseSemaphore(state->semaphore, count, NULL);',
-              'XPTRACE("XPWAKE release %ld\\n", (long)count); return ReleaseSemaphore(state->semaphore, count, NULL);',
+          rep('if (!ReleaseSemaphore(state->semaphore, chunk, NULL))',
+              'XPTRACE("XPWAKE release chunk %ld\\n", (long)chunk); if (!ReleaseSemaphore(state->semaphore, chunk, NULL))',
               'wake-release')
           rep('if (thread == NULL)',
               'XPTRACE("XPGETTID h=%p\\n", (void *)thread); if (thread == NULL)',
