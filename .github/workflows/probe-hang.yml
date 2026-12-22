@@ -1,0 +1,197 @@
+name: Probe temporario hang snes9x
+
+# TEMPORARIO: reproduz o hang do snes9x no Wine e despeja as stacks
+# (gdb attach ao processo pendurado) em anotacoes. Apagar quando servir.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/probe-hang.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build-snes9x:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar dependencias MinGW i686
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git make binutils-mingw-w64-i686 \
+            gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 \
+            mingw-w64-i686-dev
+
+      - name: Compilar snes9x com simbolos (probe)
+        run: |
+          # -g e sem -s, so para o gdb ter nomes de funcoes no bt
+          printf '\nCFLAGS += -g\nCXXFLAGS += -g\n' >> cores/snes9x/libretro/Makefile
+          sed -i 's/-static-libstdc++ -s -Wl/-static-libstdc++ -Wl/' cores/snes9x/libretro/Makefile
+          COMMIT="$(cat cores/snes9x.upstream)"
+          make -C cores/snes9x/libretro -f Makefile -j"$(nproc)" \
+            platform=win \
+            ARCH=x86 \
+            CC=i686-w64-mingw32-gcc-win32 \
+            CXX=i686-w64-mingw32-g++-win32 \
+            AR=i686-w64-mingw32-ar \
+            GIT_VERSION="\" ${COMMIT:0:7}\"" 2>&1 | tee build.log
+          grep -iE "error" build.log | head -20 || true
+          mkdir -p out
+          cp cores/snes9x/libretro/snes9x_libretro.dll out/
+
+      - name: Publicar snes9x de probe
+        uses: actions/upload-artifact@v4
+        with:
+          name: snes9x-probe-${{ github.run_id }}
+          path: out/
+
+  wine-stack:
+    needs: build-snes9x
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Wine, Xvfb e gdb
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            wine wine32:i386 xvfb xdotool imagemagick libgl1:i386 libgl1-mesa-dri:i386 gdb
+          which wine gdb Xvfb
+
+      - name: Juntar o pacote
+        run: |
+          mkdir -p pkg/cores pkg/filters/video
+          cp -r release/assets pkg/
+          cp retroarch/gfx/video_filters/*.filt pkg/filters/video/
+          cp retroarch/libretro-common/audio/dsp_filters/*.dsp pkg/filters/audio/ 2>/dev/null || mkdir -p pkg/filters/audio && cp retroarch/libretro-common/audio/dsp_filters/*.dsp pkg/filters/audio/
+
+      - name: Descarregar retroarch.exe da release 51123275821
+        uses: actions/download-artifact@v4
+        with:
+          name: RetroArch-Windows-XP-Prescott
+          run-id: 51123275821
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ra
+
+      - name: Descarregar snes9x de probe
+        uses: actions/download-artifact@v4
+        with:
+          name: snes9x-probe-${{ github.run_id }}
+          path: sn
+
+      - name: Arrancar no Wine; se pendurar, gdb attach e bt
+        run: |
+          cp ra/retroarch.exe pkg/
+          cp sn/snes9x_libretro.dll pkg/cores/
+          cat > probe.py <<'PYEOF'
+          import importlib.util, os, shutil, socket, subprocess, tempfile, time
+
+          spec = importlib.util.spec_from_file_location('tp', 'scripts/testar_pacote.py')
+          tp = importlib.util.module_from_spec(spec); spec.loader.exec_module(tp)
+
+          tmp = tempfile.mkdtemp()
+          pasta = os.path.join(tmp, 'RetroArch')
+          shutil.copytree('pkg', pasta)
+          sfc = os.path.join(tmp, 'teste.sfc')
+          open(sfc, 'wb').write(tp.rom_super_nintendo())
+          os.environ.update(DISPLAY=':98', WINEDEBUG='-all', LIBGL_ALWAYS_SOFTWARE='1',
+                            WINEARCH='win32', WINEPREFIX=os.path.join(tmp, 'wine'))
+          xvfb = subprocess.Popen(['Xvfb', ':98', '-screen', '0', '1024x768x24', '-nolisten', 'tcp'],
+                                  stderr=subprocess.DEVNULL)
+          time.sleep(2)
+          subprocess.run(['wineboot', '-i'], timeout=300, check=True)
+          cfg = os.path.join(pasta, 'teste.cfg')
+          with open(cfg, 'w') as f:
+              for k, v in {'video_driver': 'd3d8', 'video_fullscreen': 'true',
+                           'video_windowed_fullscreen': 'true', 'video_vsync': 'true',
+                           'video_filter': ':\\filters\\video\\Scanline2x.filt',
+                           'menu_driver': 'rgui', 'rgui_show_start_screen': 'false',
+                           'menu_enable_widgets': 'false', 'video_font_enable': 'false',
+                           'audio_driver': 'null', 'audio_enable': 'false',
+                           'input_joypad_driver': 'null', 'pause_nonactive': 'false',
+                           'quit_press_twice': 'false', 'config_save_on_exit': 'false',
+                           'network_cmd_enable': 'true',
+                           'network_cmd_port': '55359'}.items():
+                  f.write('%s = "%s"\n' % (k, v))
+          ra = subprocess.Popen(['wine', 'retroarch.exe', '--config', 'teste.cfg', '--verbose',
+                                 '-L', 'cores\\snes9x_libretro.dll', 'Z:' + sfc],
+                                cwd=pasta, stdout=open(cfg + '.log', 'w'), stderr=subprocess.STDOUT)
+          print('RESULTADO ra pid =', ra.pid, flush=True)
+
+          def status():
+              try:
+                  s = socket.create_connection(('127.0.0.1', 55359), timeout=2)
+                  s.sendall(b'GET_STATUS\n'); r = s.recv(200).decode(errors='replace'); s.close()
+                  return r.strip()
+              except OSError:
+                  return ''
+
+          ok = False
+          for i in range(35):
+              time.sleep(1)
+              if 'PLAYING' in status():
+                  print('RESULTADO PLAYING', flush=True); ok = True; break
+              if ra.poll() is not None:
+                  print('RESULTADO saiu com', ra.returncode, flush=True); break
+          else:
+              print('RESULTADO pendurado; estado:', repr(status()), flush=True)
+          if ok:
+              try:
+                  s = socket.create_connection(('127.0.0.1', 55359), timeout=2); s.sendall(b'QUIT\n'); s.close()
+              except OSError:
+                  pass
+              time.sleep(3)
+          if not ok and ra.poll() is None:
+              ps = subprocess.run(['ps', '-eo', 'pid,ppid,args'], capture_output=True, text=True).stdout
+              cand = []
+              for l in ps.splitlines():
+                  if 'retroarch' in l:
+                      print('PS::' + l.strip(), flush=True)
+                      cand.append(int(l.split()[0]))
+              alvos = [ra.pid] + [c for c in cand if c != ra.pid]
+              for pid in alvos:
+                  print('RESULTADO gdb attach a', pid, flush=True)
+                  try:
+                      g = subprocess.run(['gdb', '-batch', '-p', str(pid),
+                                          '-ex', 'set pagination off',
+                                          '-ex', 'thread apply all bt 18',
+                                          '-ex', 'detach', '-ex', 'quit'],
+                                         capture_output=True, text=True, timeout=90)
+                      for l in (g.stdout + g.stderr).splitlines():
+                          print('BT::' + l.rstrip(), flush=True)
+                  except subprocess.TimeoutExpired:
+                      print('BT::gdb expirou', flush=True)
+                  if ra.poll() is None:
+                      break
+          try:
+              linhas = open(cfg + '.log', errors='replace').readlines()
+          except OSError:
+              linhas = []
+          for l in linhas[-15:]:
+              print('LOG::' + l.rstrip('\r\n'), flush=True)
+          if ra.poll() is None:
+              ra.kill(); ra.wait()
+          subprocess.run(['wineserver', '-k'])
+          xvfb.terminate(); xvfb.wait()
+          shutil.rmtree(tmp, ignore_errors=True)
+          PYEOF
+          python3 probe.py 2>&1 | tee probe-out.txt
+        shell: bash
+
+      - name: Stacks em anotacoes
+        if: always()
+        run: |
+          test -f probe-out.txt || exit 0
+          grep -E "^(RESULTADO|PS::|BT::|LOG::)" probe-out.txt | head -n 120 | while read -r l; do
+            esc=$(printf '%s' "$l" | sed 's/%/%25/g')
+            echo "::notice::$esc"
+          done
+          true
