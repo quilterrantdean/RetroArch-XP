@@ -21,7 +21,10 @@
  * isso cada funcao vem tambem com o seu ponteiro __imp_ a apontar
  * para a implementacao local, e os nomes publicos sao wrappers finos
  * sobre essa implementacao - assim nenhum endereco e tirado de uma
- * funcao declarada dllimport.
+ * funcao declarada dllimport. ATENCAO: as implementacoes xp_impl_*
+ * tem de ser WINAPI (stdcall) como os wrappers: quem chama via __imp_
+ * usa a convencao do Windows, e uma implementacao cdecl desalinhava
+ * a stack em cada chamada e corrompia o endereco de retorno.
  *
  * As condicoes de variavel sao as de sempre: um semaforo conta os
  * wakeups e um contador guarda quantas threads estao a espera, tudo
@@ -59,7 +62,7 @@ typedef struct xp_cv_state
    volatile LONG waiters;
 } xp_cv_state_t;
 
-static VOID xp_impl_InitializeConditionVariable(xp_condition_variable_t *cond)
+static VOID WINAPI xp_impl_InitializeConditionVariable(xp_condition_variable_t *cond)
 {
    xp_cv_state_t *state = (xp_cv_state_t*)calloc(1, sizeof(xp_cv_state_t));
    if (!state)
@@ -79,7 +82,7 @@ static VOID xp_impl_InitializeConditionVariable(xp_condition_variable_t *cond)
    cond->Ptr = state;
 }
 
-static BOOL xp_impl_SleepConditionVariableCS(xp_condition_variable_t *cond,
+static BOOL WINAPI xp_impl_SleepConditionVariableCS(xp_condition_variable_t *cond,
       CRITICAL_SECTION *critical_section, DWORD timeout)
 {
    xp_cv_state_t *state = (xp_cv_state_t*)cond->Ptr;
@@ -134,12 +137,12 @@ static BOOL xp_cv_wake(xp_condition_variable_t *cond, LONG count)
    return TRUE;
 }
 
-static BOOL xp_impl_WakeConditionVariable(xp_condition_variable_t *cond)
+static BOOL WINAPI xp_impl_WakeConditionVariable(xp_condition_variable_t *cond)
 {
    return xp_cv_wake(cond, 1);
 }
 
-static BOOL xp_impl_WakeAllConditionVariable(xp_condition_variable_t *cond)
+static BOOL WINAPI xp_impl_WakeAllConditionVariable(xp_condition_variable_t *cond)
 {
    return xp_cv_wake(cond, 0x7fffffff);
 }
@@ -165,7 +168,7 @@ typedef struct xp_thread_basic_information
    ULONG_PTR ServiceTableCookie;
 } xp_thread_basic_information_t;
 
-static DWORD xp_impl_GetThreadId(HANDLE thread)
+static DWORD WINAPI xp_impl_GetThreadId(HANDLE thread)
 {
    xp_thread_basic_information_t info;
    xp_nt_query_information_thread_t query;
