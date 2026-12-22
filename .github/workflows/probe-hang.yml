@@ -30,8 +30,9 @@ jobs:
 
       - name: Compilar snes9x com simbolos (probe)
         run: |
-          # -g e sem -s, so para o gdb ter nomes de funcoes no bt
-          printf '\nCFLAGS += -g\nCXXFLAGS += -g\n' >> cores/snes9x/libretro/Makefile
+          # -gstabs (lido pelo dbghelp do Wine) e sem -s, para as traces
+          # trazerem nomes de funcoes
+          printf '\nCFLAGS += -gstabs\nCXXFLAGS += -gstabs\n' >> cores/snes9x/libretro/Makefile
           sed -i 's/-static-libstdc++ -s -Wl/-static-libstdc++ -Wl/' cores/snes9x/libretro/Makefile
           COMMIT="$(cat cores/snes9x.upstream)"
           make -C cores/snes9x/libretro -f Makefile -j"$(nproc)" \
@@ -102,8 +103,9 @@ jobs:
           shutil.copytree('pkg', pasta)
           sfc = os.path.join(tmp, 'teste.sfc')
           open(sfc, 'wb').write(tp.rom_super_nintendo())
-          os.environ.update(DISPLAY=':98', WINEDEBUG='-all', LIBGL_ALWAYS_SOFTWARE='1',
+          os.environ.update(DISPLAY=':98', LIBGL_ALWAYS_SOFTWARE='1',
                             WINEARCH='win32', WINEPREFIX=os.path.join(tmp, 'wine'))
+          os.environ.pop('WINEDEBUG', None)  # default: canal err ligado (trace de crash)
           xvfb = subprocess.Popen(['Xvfb', ':98', '-screen', '0', '1024x768x24', '-nolisten', 'tcp'],
                                   stderr=subprocess.DEVNULL)
           time.sleep(2)
@@ -150,6 +152,24 @@ jobs:
                   pass
               time.sleep(3)
           if not ok and ra.poll() is None:
+              # 1) SIGSEGV: o Wine imprime a backtrace no log
+              import signal
+              print('RESULTADO a enviar SIGSEGV a', ra.pid, flush=True)
+              os.kill(ra.pid, signal.SIGSEGV)
+              for _ in range(20):
+                  time.sleep(0.5)
+                  if ra.poll() is not None:
+                      break
+              print('RESULTADO apos SIGSEGV poll =', ra.poll(), flush=True)
+              try:
+                  linhas = open(cfg + '.log', errors='replace').readlines()
+              except OSError:
+                  linhas = []
+              for l in linhas[-45:]:
+                  print('CRASH::' + l.rstrip('\r\n'), flush=True)
+              print('RESULTADO fim do crash', flush=True)
+          if not ok and ra.poll() is None:
+              # 2) reserva: gdb so a thread principal
               ps = subprocess.run(['ps', '-eo', 'pid,ppid,args'], capture_output=True, text=True).stdout
               cand = []
               for l in ps.splitlines():
@@ -171,13 +191,8 @@ jobs:
                       n = 0
                       for l in (g.stdout + g.stderr).splitlines():
                           ls = l.strip()
-                          interessante = ('snes9x' in ls or 'xp_' in ls or 'xp_impl' in ls
-                                          or 'Condition' in ls or 'pthread' in ls
-                                          or 'Sleep' in ls or 'WaitFor' in ls
-                                          or 'EnterCritical' in ls or 'cond' in ls.lower()
-                                          or ls.startswith('#0 ') or ls.startswith('#1 ')
-                                          or ls.startswith('#2 ') or ls.startswith('Thread '))
-                          if interessante and n < 44:
+                          interessante = ls.startswith('#') or ls.startswith('Thread ')
+                          if interessante and n < 20:
                               print('BT::' + l.rstrip(), flush=True); n += 1
                       print('BT::(linhas uteis:', n, ')', flush=True)
                   except subprocess.TimeoutExpired:
