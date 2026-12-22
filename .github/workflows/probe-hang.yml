@@ -28,12 +28,50 @@ jobs:
             gcc-mingw-w64-i686-win32 g++-mingw-w64-i686-win32 \
             mingw-w64-i686-dev
 
-      - name: Compilar snes9x com simbolos (probe)
+      - name: nm: quem referencia as APIs do Vista
         run: |
-          # -gstabs (lido pelo dbghelp do Wine) e sem -s, para as traces
-          # trazerem nomes de funcoes
-          printf '\nCFLAGS += -gstabs\nCXXFLAGS += -gstabs\n' >> cores/snes9x/libretro/Makefile
-          sed -i 's/-static-libstdc++ -s -Wl/-static-libstdc++ -Wl/' cores/snes9x/libretro/Makefile
+          for a in $(find /usr -name 'libstdc++.a' -o -name 'libmcfgthread*.a' -o -name 'libwinpthread*.a' -o -name 'libgcc.a' 2>/dev/null | grep i686 | sort -u); do
+            echo "== $a"
+            i686-w64-mingw32-nm -A "$a" 2>/dev/null | grep -iE "ConditionVariable|GetThreadId" | head -n 15 | while read -r l; do echo "::notice::NM2 $(basename "$a") $l"; done
+          done
+          true
+
+      - name: Compilar snes9x com traces no shim (probe)
+        run: |
+          python3 - <<'PYEOF'
+          p = 'cores/snes9x/libretro/xp_compat.c'
+          s = open(p).read()
+          def rep(a, b, nome):
+              global s
+              assert s.count(a) == 1, (nome, s.count(a))
+              s = s.replace(a, b)
+          rep('#include <stdlib.h>',
+              '#include <stdlib.h>\n#include <stdio.h>\n#define XPTRACE(...) do { fprintf(stderr, __VA_ARGS__); fflush(stderr); } while (0)',
+              'include')
+          rep('xp_cv_state_t *state = (xp_cv_state_t*)calloc(1, sizeof(xp_cv_state_t));',
+              'XPTRACE("XPINIT\\n"); xp_cv_state_t *state = (xp_cv_state_t*)calloc(1, sizeof(xp_cv_state_t));',
+              'init')
+          rep('xp_cv_state_t *state = (xp_cv_state_t*)cond->Ptr;\n   DWORD result;',
+              'XPTRACE("XPSLEEP to=%lu\\n", (unsigned long)timeout); xp_cv_state_t *state = (xp_cv_state_t*)cond->Ptr;\n   DWORD result;',
+              'sleep-entry')
+          rep('return result == WAIT_OBJECT_0;',
+              'XPTRACE("XPSLEEP ret %lu\\n", (unsigned long)result); return result == WAIT_OBJECT_0;',
+              'sleep-ret')
+          rep('xp_cv_state_t *state = (xp_cv_state_t*)cond->Ptr;\n   LONG waiters;',
+              'XPTRACE("XPWAKE count=%ld\\n", (long)count); xp_cv_state_t *state = (xp_cv_state_t*)cond->Ptr;\n   LONG waiters;',
+              'wake-entry')
+          rep('if (waiters <= 0)',
+              'XPTRACE("XPWAKE waiters=%ld\\n", (long)waiters); if (waiters <= 0)',
+              'wake-waiters')
+          rep('return ReleaseSemaphore(state->semaphore, count, NULL);',
+              'XPTRACE("XPWAKE release %ld\\n", (long)count); return ReleaseSemaphore(state->semaphore, count, NULL);',
+              'wake-release')
+          rep('if (thread == NULL)',
+              'XPTRACE("XPGETTID h=%p\\n", (void *)thread); if (thread == NULL)',
+              'gettid')
+          open(p, 'w').write(s)
+          print('traces injectados OK')
+          PYEOF
           COMMIT="$(cat cores/snes9x.upstream)"
           make -C cores/snes9x/libretro -f Makefile -j"$(nproc)" \
             platform=win \
@@ -151,54 +189,17 @@ jobs:
               except OSError:
                   pass
               time.sleep(3)
-          if not ok and ra.poll() is None:
-              # 1) SIGSEGV: o Wine imprime a backtrace no log
-              import signal
-              print('RESULTADO a enviar SIGSEGV a', ra.pid, flush=True)
-              os.kill(ra.pid, signal.SIGSEGV)
-              for _ in range(20):
-                  time.sleep(0.5)
-                  if ra.poll() is not None:
-                      break
-              print('RESULTADO apos SIGSEGV poll =', ra.poll(), flush=True)
+          if ra.poll() is None:
+              time.sleep(2)
               try:
                   linhas = open(cfg + '.log', errors='replace').readlines()
               except OSError:
                   linhas = []
-              for l in linhas[-45:]:
-                  print('CRASH::' + l.rstrip('\r\n'), flush=True)
-              print('RESULTADO fim do crash', flush=True)
-          if not ok and ra.poll() is None:
-              # 2) reserva: gdb so a thread principal
-              ps = subprocess.run(['ps', '-eo', 'pid,ppid,args'], capture_output=True, text=True).stdout
-              cand = []
-              for l in ps.splitlines():
-                  if 'retroarch' in l:
-                      print('PS::' + l.strip(), flush=True)
-                      cand.append(int(l.split()[0]))
-              alvos = [ra.pid] + [c for c in cand if c != ra.pid]
-              subprocess.run(['sudo', 'sysctl', '-w', 'kernel.yama.ptrace_scope=0'],
-                             capture_output=True)
-              for pid in alvos:
-                  print('RESULTADO gdb attach a', pid, flush=True)
-                  try:
-                      g = subprocess.run(['sudo', 'gdb', '-batch', '-p', str(pid),
-                                          '-ex', 'set pagination off',
-                                          '-ex', 'set debuginfod enabled off',
-                                          '-ex', 'thread apply all bt 18',
-                                          '-ex', 'detach', '-ex', 'quit'],
-                                         capture_output=True, text=True, timeout=120)
-                      n = 0
-                      for l in (g.stdout + g.stderr).splitlines():
-                          ls = l.strip()
-                          interessante = ls.startswith('#') or ls.startswith('Thread ')
-                          if interessante and n < 20:
-                              print('BT::' + l.rstrip(), flush=True); n += 1
-                      print('BT::(linhas uteis:', n, ')', flush=True)
-                  except subprocess.TimeoutExpired:
-                      print('BT::gdb expirou', flush=True)
-                  if ra.poll() is None:
-                      break
+              traces = [l.rstrip('\r\n') for l in linhas
+                        if 'XPINIT' in l or 'XPSLEEP' in l or 'XPWAKE' in l or 'XPGETTID' in l]
+              print('RESULTADO traces no log:', len(traces), flush=True)
+              for l in traces[-35:]:
+                  print('TR::' + l, flush=True)
           try:
               linhas = open(cfg + '.log', errors='replace').readlines()
           except OSError:
