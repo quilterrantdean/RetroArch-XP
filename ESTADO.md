@@ -77,7 +77,10 @@ cosmético, sem impacto conhecido.
    thread), incluindo os ponteiros `__imp_` — definir só as funções não
    chega, o linker vai buscar os stubs ao `libkernel32.a`. Verificado:
    imports do kernel32 do snes9x passam de 64 para 63 símbolos, sem nenhum
-   pós-XP. Falta retestar na máquina XP real (ver TODO).
+   pós-XP. **Armadilha apanhada no teste no Wine:** as implementações
+   apontadas pelos `__imp_` têm de ser `WINAPI` (stdcall) como os
+   wrappers; com cdecl, cada chamada desalinhava a stack e a DLL crashava
+   no primeiro uso da condição. Falta retestar na máquina XP real (ver TODO).
 2. **Menu invisível com filtros de vídeo** (D3D8): abrir o menu reiniciava o
    device e deitava fora a frame em cache; com o core em pausa nenhuma frame
    nova chegava e o menu nunca era desenhado. Corrigido em `gfx/drivers/d3d8.c`.
