@@ -19,4 +19,5 @@ def function(signature):
 
 (here / 'driver_code.inc').write_text('\n'.join((
     function('static void d3d8_sw_fb_unlock(d3d8_renderchain_t *chain)'),
+    function('static void d3d8_sw_fb_retire(d3d8_renderchain_t *chain)'),
     function('static void d3d8_deinitialize(d3d8_video_t *d3d)'))) + '\n')

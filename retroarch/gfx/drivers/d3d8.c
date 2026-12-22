@@ -166,6 +166,8 @@ typedef struct d3d8_video
    bool should_resize;
    bool quitting;
    bool needs_restore;
+   /* The presentation interval the device was made or last reset with */
+   UINT present_interval;
    bool overlays_enabled;
    /* overlays[].tex are the overlay pack's (load_textures) */
    bool overlays_borrowed;
@@ -544,6 +546,23 @@ static void d3d8_sw_fb_unlock(d3d8_renderchain_t *chain)
       return;
    IDirect3DTexture8_UnlockRect((LPDIRECT3DTEXTURE8)chain->tex, 0);
    chain->lent = NULL;
+}
+
+/* Before the frame texture goes: the loan back, and the cached frame
+ * forgotten if it lies in there, as one a core wrote into its loan does.
+ * A filter draws into the loan from the core's own frame, which stays:
+ * without it a paused core has nothing to replay, and the menu opened
+ * over it is never drawn. */
+static void d3d8_sw_fb_retire(d3d8_renderchain_t *chain)
+{
+   const uint8_t *bits = chain->lent ? chain->lent : chain->held;
+   if (!bits)
+      return;
+   d3d8_sw_fb_unlock(chain);
+   if (!video_driver_cached_frame_try_retire(bits,
+            (size_t)chain->lent_pitch * VIDEO_SCALE_H(chain->tex_dims)))
+      video_driver_cached_frame_retire();
+   chain->held = NULL;
 }
 
 /* Past @dims cleared, after a frame of another size: the whole texture
@@ -2039,14 +2058,11 @@ static void d3d8_deinitialize(d3d8_video_t *d3d)
    {
       LPDIRECT3DTEXTURE8      tex = (LPDIRECT3DTEXTURE8)chain->tex;
       LPDIRECT3DVERTEXBUFFER8 vbo = (LPDIRECT3DVERTEXBUFFER8)chain->vertex_buf;
-      /* The cached frame may lie in the texture the core was lent */
-      if (tex && (chain->lent || chain->held))
-      {
-         d3d8_sw_fb_unlock(chain);
-         video_driver_cached_frame_retire();
-      }
       if (tex)
+      {
+         d3d8_sw_fb_retire(chain);
          IDirect3DTexture8_Release(tex);
+      }
       if (vbo)
          IDirect3DVertexBuffer8_Release(vbo);
       chain->vertex_buf = NULL;
@@ -2300,6 +2316,7 @@ static bool d3d8_init_base(void *data, const video_info_t *info)
             d3d->cur_mon_id)
       )
       return false;
+   d3d->present_interval = FS_PRESENTINTERVAL(&d3dpp);
    return true;
 }
 
@@ -2393,6 +2410,8 @@ static bool d3d8_initialize(d3d8_video_t *d3d, const video_info_t *info)
          if ((ret = d3d8_init_base(d3d, info)))
             RARCH_LOG("[D3D8] Recovered from dead state.\n");
       }
+      else
+         d3d->present_interval = FS_PRESENTINTERVAL(&d3dpp);
 
 #ifdef HAVE_MENU
       /* With threaded video a restore runs on the video thread (the
@@ -2511,6 +2530,18 @@ static void d3d8_set_nonblock_state(void *data, bool state,
          D3DPRESENT_INTERVAL_ONE : D3DPRESENT_INTERVAL_IMMEDIATE
          );
 #else
+   /* A reset only for an interval the device does not have: the menu
+    * asks for its own each time it opens, and a reset takes the frame
+    * texture along and loads the menu's textures again. A lost device
+    * is reset whatever it has. */
+   if (     !d3d->needs_restore
+         && IDirect3DDevice8_TestCooperativeLevel(d3d->dev) == D3D_OK)
+   {
+      D3DPRESENT_PARAMETERS d3dpp;
+      d3d8_make_d3dpp(d3d, &d3d->video_info, &d3dpp);
+      if (FS_PRESENTINTERVAL(&d3dpp) == d3d->present_interval)
+         return;
+   }
    d3d->needs_restore           = true;
    d3d8_restore(d3d);
 #endif
@@ -3693,6 +3724,7 @@ static bool d3d8_frame(void *data, const void *frame,
    bool menu_is_alive                  = (video_info->menu_st_flags & MENU_ST_FLAG_ALIVE) ? true : false;
 #endif
    bool views_per_eye                  = false;
+   bool menu_only                      = false;
 #ifdef D3D8_VIEWS
    void *view_chains[RETRO_VIDEO_VIEWS_MAX];
    video_views_rect_t view_rects[RETRO_VIDEO_VIEWS_MAX];
@@ -3712,7 +3744,20 @@ static bool d3d8_frame(void *data, const void *frame,
                     &d3d->views.layout))
 #endif
       )
-      return true;
+   {
+#ifdef HAVE_MENU
+      /* A menu over a core with no frame to replay, as when the memory
+       * it was in went with a reset, is drawn over what the frame
+       * texture holds, or over nothing */
+      menu_only = menu_is_alive
+#ifdef D3D8_VIEWS
+         && !d3d->views.active
+#endif
+         ;
+#endif
+      if (!menu_only)
+         return true;
+   }
 
    /* We cannot recover in fullscreen. */
    if (d3d->needs_restore)
@@ -3734,23 +3779,26 @@ static bool d3d8_frame(void *data, const void *frame,
    }
 
 #ifdef D3D8_VIEWS
-   d3d->views.frame_dims = dims;
-   views = d3d8_views_setup(d3d, video_info, msg, &views_blend,
-         &views_fallback, view_chains, view_rects, &view_picks);
-   /* The out viewport is the whole window while views draw. */
-   if (views != d3d->views.active)
+   if (!menu_only)
    {
-      d3d->views.active  = views;
-      d3d->should_resize = true;
+      d3d->views.frame_dims = dims;
+      views = d3d8_views_setup(d3d, video_info, msg, &views_blend,
+            &views_fallback, view_chains, view_rects, &view_picks);
+      /* The out viewport is the whole window while views draw. */
+      if (views != d3d->views.active)
+      {
+         d3d->views.active  = views;
+         d3d->should_resize = true;
+      }
+      if (!video_views_chains_behind(&d3d->views.chains, &video_info->views))
+         retro_atomic_store_release_int(&d3d->views.fallback,
+               views_fallback ? 1 : 0);
    }
-   if (!video_views_chains_behind(&d3d->views.chains, &video_info->views))
-      retro_atomic_store_release_int(&d3d->views.fallback,
-            views_fallback ? 1 : 0);
    /* As the main thread laid the UI out: overlays are hidden. */
    views_per_eye = video_views_ui_per_eye(&video_info->views,
          &video_info->views_layout, true);
    /* Nothing to draw the frame whole from */
-   if (!frame && !views)
+   if (!frame && !views && !menu_only)
       return true;
 #endif
 
@@ -3809,9 +3857,18 @@ static bool d3d8_frame(void *data, const void *frame,
    }
    else
 #endif
-   d3d8_render(d3d, d3d->dev, (d3d8_renderchain_t*)d3d->renderchain_data, frame,
-            frame_width, frame_height,
+   if (frame)
+      d3d8_render(d3d, d3d->dev, (d3d8_renderchain_t*)d3d->renderchain_data,
+            frame, frame_width, frame_height,
             pitch, d3d->dev_rotation);
+   else
+   {
+      d3d8_renderchain_t *chain = (d3d8_renderchain_t*)d3d->renderchain_data;
+      d3d8_sw_fb_unlock(chain);
+      /* The texture of a device just reset holds none */
+      if (chain->content_dims)
+         d3d8_draw_frame(d3d, d3d->dev, chain);
+   }
 
    if (black_frame_insertion && !d3d->menu->enabled)
    {
