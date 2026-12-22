@@ -81,6 +81,9 @@ jobs:
           rep('if (!state->semaphore)',
               'XPTRACE("XPINIT semcall ret %p\\n", (void*)state->semaphore); if (!state->semaphore)',
               'init-semcall')
+          rep('DeleteCriticalSection(&state->lock);',
+              'XPTRACE("XPINIT cleanup\\n"); DeleteCriticalSection(&state->lock);',
+              'init-cleanup')
           rep('xp_impl_InitializeConditionVariable(cond);',
               'XPTRACE("XPINIT wrap-in\\n"); xp_impl_InitializeConditionVariable(cond); XPTRACE("XPINIT wrap-out\\n");',
               'init-wrap')
@@ -164,11 +167,6 @@ jobs:
         run: |
           cp ra/retroarch.exe pkg/
           cp sn/snes9x_libretro.dll pkg/cores/
-          cp sn/semtest.exe pkg/ 2>/dev/null || true
-          export WINEARCH=win32
-          export WINEPREFIX="$PWD/wptest"
-          timeout 120 wine semtest.exe 2>&1 | while read -r l; do echo "RESULTADO $l"; done
-          echo "RESULTADO semtest fim (timeout doutabove = pendurou)" 
           cat > probe.py <<'PYEOF'
           import importlib.util, os, shutil, socket, subprocess, tempfile, time
 
