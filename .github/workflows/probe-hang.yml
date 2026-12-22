@@ -84,6 +84,9 @@ jobs:
           rep('DeleteCriticalSection(&state->lock);',
               'XPTRACE("XPINIT cleanup\\n"); DeleteCriticalSection(&state->lock);',
               'init-cleanup')
+          rep('free(state);',
+              'XPTRACE("XPINIT cleanup cs-ok\\n"); free(state);',
+              'init-cleanup2')
           rep('xp_impl_InitializeConditionVariable(cond);',
               'XPTRACE("XPINIT wrap-in\\n"); xp_impl_InitializeConditionVariable(cond); XPTRACE("XPINIT wrap-out\\n");',
               'init-wrap')
@@ -243,8 +246,7 @@ jobs:
                       for k in range(max(0, j-3), min(len(linhas), j+3)):
                           print('RESULTADO CTX%d %s' % (k-j, linhas[k].rstrip('\r\n')), flush=True)
                       break
-              for i, l in enumerate(traces[-6:]):
-                  print('RESULTADO TRACE%d %s' % (i, l), flush=True)
+              print('RESULTADO TRACES>>' + '|'.join(traces[-8:]), flush=True)
           try:
               linhas = open(cfg + '.log', errors='replace').readlines()
           except OSError:
