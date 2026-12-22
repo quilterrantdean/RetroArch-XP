@@ -197,14 +197,17 @@ jobs:
                   linhas = []
               traces = [l.rstrip('\r\n') for l in linhas
                         if 'XPINIT' in l or 'XPSLEEP' in l or 'XPWAKE' in l or 'XPGETTID' in l]
-              print('RESULTADO traces no log:', len(traces), flush=True)
-              for l in traces[-35:]:
-                  print('TR::' + l, flush=True)
+              cont = {}
+              for t in ('XPINIT', 'XPSLEEP', 'XPWAKE', 'XPGETTID'):
+                  cont[t] = sum(1 for l in traces if t in l)
+              print('RESULTADO traces:', cont, flush=True)
+              for i, l in enumerate(traces[-6:]):
+                  print('RESULTADO TRACE%d %s' % (i, l), flush=True)
           try:
               linhas = open(cfg + '.log', errors='replace').readlines()
           except OSError:
               linhas = []
-          for l in linhas[-15:]:
+          for l in linhas[-3:]:
               print('LOG::' + l.rstrip('\r\n'), flush=True)
           if ra.poll() is None:
               ra.kill(); ra.wait()
