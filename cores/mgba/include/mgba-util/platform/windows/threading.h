@@ -43,29 +43,57 @@ static inline int MutexUnlock(Mutex* mutex) {
 	return GetLastError();
 }
 
+// Condition variables only exist from Vista on. Here one is an event that
+// wakes everyone waiting on it, as the real one may too: whoever waits has to
+// check again what it was waiting for.
+static inline void xp_InitializeConditionVariable(CONDITION_VARIABLE* cond) {
+	cond->Ptr = CreateEvent(NULL, TRUE, FALSE, NULL);
+}
+
+static inline BOOL xp_SleepConditionVariableCS(CONDITION_VARIABLE* cond, CRITICAL_SECTION* mutex, DWORD timeoutMs) {
+	HANDLE event = cond->Ptr;
+	DWORD result;
+	if (!event) {
+		return FALSE;
+	}
+	ResetEvent(event);
+	LeaveCriticalSection(mutex);
+	result = WaitForSingleObject(event, timeoutMs);
+	EnterCriticalSection(mutex);
+	return result == WAIT_OBJECT_0;
+}
+
+static inline void xp_WakeAllConditionVariable(CONDITION_VARIABLE* cond) {
+	if (cond->Ptr) {
+		SetEvent(cond->Ptr);
+	}
+}
+
 static inline int ConditionInit(Condition* cond) {
-	InitializeConditionVariable(cond);
+	xp_InitializeConditionVariable(cond);
 	return GetLastError();
 }
 
 static inline int ConditionDeinit(Condition* cond) {
-	// This is a no-op on Windows
-	UNUSED(cond);
+	if (cond->Ptr) {
+		CloseHandle(cond->Ptr);
+		cond->Ptr = NULL;
+	}
 	return 0;
 }
 
 static inline int ConditionWait(Condition* cond, Mutex* mutex) {
-	SleepConditionVariableCS(cond, mutex, INFINITE);
+	xp_SleepConditionVariableCS(cond, mutex, INFINITE);
 	return GetLastError();
 }
 
 static inline int ConditionWaitTimed(Condition* cond, Mutex* mutex, int32_t timeoutMs) {
-	SleepConditionVariableCS(cond, mutex, timeoutMs);
+	xp_SleepConditionVariableCS(cond, mutex, timeoutMs);
 	return GetLastError();
 }
 
 static inline int ConditionWake(Condition* cond) {
-	WakeAllConditionVariable(cond);
+	xp_WakeAllConditionVariable(cond);
 	return GetLastError();
 }
 

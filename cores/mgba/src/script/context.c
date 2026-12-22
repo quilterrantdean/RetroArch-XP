@@ -98,7 +98,7 @@ void mScriptContextInit(struct mScriptContext* context) {
 #ifdef USE_PTHREADS
 	pthread_once(&_contextOnce, _createTLS);
 #elif _WIN32
-	InitOnceExecuteOnce(&_contextOnce, _createTLS, NULL, 0);
+	xp_InitOnceExecuteOnce(&_contextOnce, _createTLS, NULL, 0);
 #endif
 	HashTableInit(&context->rootScope, 0, (void (*)(void*)) mScriptValueDeref);
 	HashTableInit(&context->engines, 0, _engineContextDestroy);

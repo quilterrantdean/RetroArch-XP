@@ -208,7 +208,7 @@ static THREAD_ENTRY _mCoreThreadRun(void* context) {
 #ifdef USE_PTHREADS
 	pthread_once(&_contextOnce, _createTLS);
 #elif _WIN32
-	InitOnceExecuteOnce(&_contextOnce, _createTLS, NULL, 0);
+	xp_InitOnceExecuteOnce(&_contextOnce, _createTLS, NULL, 0);
 #endif
 
 	ThreadLocalSetKey(_contextKey, threadContext);
@@ -715,7 +715,7 @@ struct mCoreThread* mCoreThreadGet(void) {
 #ifdef USE_PTHREADS
 	pthread_once(&_contextOnce, _createTLS);
 #elif _WIN32
-	InitOnceExecuteOnce(&_contextOnce, _createTLS, NULL, 0);
+	xp_InitOnceExecuteOnce(&_contextOnce, _createTLS, NULL, 0);
 #endif
 	return ThreadLocalGetValue(_contextKey);
 }

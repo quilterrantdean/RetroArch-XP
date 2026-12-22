@@ -23,15 +23,33 @@ CXX_GUARD_START
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-// Require Windows 7 or newer
+// Windows XP SP3
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0601
+#define _WIN32_WINNT 0x0501
 #elif _WIN32_WINNT < 0x0601
 #undef _WIN32_WINNT
-#define _WIN32_WINNT 0x0601
+#define _WIN32_WINNT 0x0501
 #endif
 // WinSock2 gets very angry if it's included too late
 #include <winsock2.h>
+
+// InitOnceExecuteOnce only exists from Vista on
+typedef BOOL (WINAPI *XpInitOnceFn)(INIT_ONCE*, PVOID, PVOID*);
+static inline BOOL xp_InitOnceExecuteOnce(INIT_ONCE* once, XpInitOnceFn fn, PVOID param, PVOID* context) {
+	LONG volatile* state = (LONG volatile*) &once->Ptr; // 0: not run, 1: running, 2: done
+	for (;;) {
+		LONG was = InterlockedCompareExchange(state, 1, 0);
+		if (was == 0) {
+			BOOL ok = fn(once, param, context);
+			InterlockedExchange(state, ok ? 2 : 0);
+			return ok;
+		}
+		if (was == 2) {
+			return TRUE;
+		}
+		Sleep(0);
+	}
+}
 #endif
 
 #include <assert.h>
