@@ -143,6 +143,7 @@ typedef char win32_dwm_timing_info_size_check[
 #include "../../verbosity.h"
 #include "../../paths.h"
 #include "../../retroarch.h"
+#include "../../command.h"
 #include "../video_driver.h"
 #ifdef HAVE_THREADS
 #include "../video_thread_wrapper.h"
@@ -1230,18 +1231,32 @@ static LRESULT CALLBACK wnd_proc_common(
                   (uint32_t)wparam, mod, RETRO_DEVICE_KEYBOARD);
          }
          return TRUE;
-      /* The session is ending (shutdown, logoff): take the ordinary
-       * quit while there is still a main thread to take it on, or the
-       * process is killed with its configuration unsaved. Answering
-       * the query lets the shutdown proceed; the quit proceeds with
-       * it, as fast as one frame. */
+      /* Shutdown or logoff. The query is only a question - another
+       * program can still cancel - so nothing quits yet. */
       case WM_QUERYENDSESSION:
-         g_win32_flags |= WIN32_CMN_FLAG_QUIT;
-         *quit          = true;
          return TRUE;
+      /* Confirmed (wparam TRUE): the process can be killed any time
+       * after this returns, so save here, now. No quit is started
+       * afterwards, which could be cut off half way through rewriting
+       * the same files. With threaded video this runs on the video
+       * thread, where saving would race the main thread: there, ask
+       * for the ordinary quit and hope it makes it in time. */
       case WM_ENDSESSION:
-         g_win32_flags |= WIN32_CMN_FLAG_QUIT;
-         *quit          = true;
+         if (!wparam)
+            break;
+#ifdef HAVE_THREADS
+         if (!task_is_on_main_thread())
+         {
+            g_win32_flags |= WIN32_CMN_FLAG_QUIT;
+            *quit          = true;
+            break;
+         }
+#endif
+         win32_save_position();
+         if (     config_get_ptr()->bools.savestate_auto_save
+               && runloop_content_loaded())
+            command_event_save_auto_state();
+         retroarch_save_for_suspend();
          break;
       case WM_CLOSE:
       case WM_DESTROY:
