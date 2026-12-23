@@ -1508,13 +1508,14 @@ static void frontend_win32_deinit(void *data)
 #if defined(_WIN32) && !defined(_XBOX) && !defined(__WINRT__)
 /* The console window being closed, or the session ending, reaches a
  * console process through this handler on its own thread - never
- * through the window procedure, and with no handler at all the system
- * simply kills the process, configuration save and all. Asking the
- * window to close instead runs the ordinary quit (auto-save state,
- * config, credentials) on the main thread, and returning TRUE keeps
- * the system from killing the process while that runs. All this does
- * is set the same flag WM_CLOSE sets and post the same message: both
- * are safe to do from here. */
+ * through the window procedure. Ask the window to close, so the
+ * ordinary quit (auto-save state, config, credentials) runs on the
+ * main thread.
+ *
+ * For close/logoff/shutdown the system ends the process as soon as the
+ * handler returns, so it must not return: the main thread's exit ends
+ * this thread with the rest of the process, and if the quit hangs the
+ * system's own time limit (about 5 s) still applies. */
 static BOOL WINAPI frontend_win32_console_handler(DWORD type)
 {
    if (     type == CTRL_C_EVENT
@@ -1526,6 +1527,8 @@ static BOOL WINAPI frontend_win32_console_handler(DWORD type)
       g_win32_flags |= WIN32_CMN_FLAG_QUIT;
       if (main_window.hwnd)
          PostMessage(main_window.hwnd, WM_CLOSE, 0, 0);
+      if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT)
+         Sleep(INFINITE);
       return TRUE;
    }
    return FALSE;
