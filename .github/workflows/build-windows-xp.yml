@@ -2,7 +2,7 @@ name: Build RetroArch Windows XP (Prescott)
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, dev-xp, claude/01]
   workflow_dispatch:
   workflow_call:
 
